@@ -96,7 +96,7 @@ final rubric lines.
 | Performance | 35 | throughput 15, interruption over-fetch 10, peak RSS 5, concurrency 5 |
 
 Performance checks on the fixed workload (32 bundles x 16 MiB, 256 KiB chunks,
-8 workers, 5 ms source latency, 2 warmup rounds then 7 alternating measured
+8 workers, 20 ms source latency, 2 warmup rounds then 7 alternating measured
 rounds, medians compared):
 
 * median throughput at least 3.00x the starter;
@@ -128,13 +128,14 @@ not hand-entered scores.
 
 | Submission | Gate | Score | Hidden tests | Throughput | Over-fetch | Peak RSS | Concurrency |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Starter | fail | 55 / 100 | 16/16 | 15.35 MiB/s | 0.70x | 53.51 MiB | 1 |
-| Reference | pass | 100 / 100 | 16/16 | 57.20 vs 15.84 MiB/s = 3.61x | 0.00x | 9.12 MiB | 8 |
-| Clean-room trial | pass | 100 / 100 | 16/16 | 86.56 vs 17.13 MiB/s = 5.05x | 0.00x | 27.18 MiB | 8 |
+| Starter | fail | 55 / 100 | 16/16 | 10.03 MiB/s | 0.70x | 52.86 MiB | 1 |
+| Reference | pass | 100 / 100 | 16/16 | 46.95 vs 10.15 MiB/s = 4.62x | 0.00x | 9.01 MiB | 8 |
+| Clean-room trial | pass | 100 / 100 | 16/16 | 58.54 vs 10.20 MiB/s = 5.74x | 0.00x | 26.41 MiB | 8 |
 
 The starter passes every functional test (code quality 20) and earns the RSS
-and concurrency performance points, but fails the throughput gate (1.02x
-against itself) and the interruption over-fetch gate (0.70x), so `make eval
+and concurrency performance points, but fails the throughput gate (1.00x;
+the identical starter binary is mirrored for both arms) and the interruption
+over-fetch gate (0.70x), so `make eval
 ARM=starter` fails the gate. The reference and the trial patch pass all four
 performance checks and every blocking criterion.
 

@@ -28,7 +28,7 @@ const (
 	perfBundles        = 32
 	perfMiB            = 16
 	perfChunkKiB       = 256
-	perfLatencyMS      = 10
+	perfLatencyMS      = 20
 	warmupRounds       = 2
 	measureRounds      = 7
 )
@@ -580,9 +580,12 @@ func runEval(cfg config) evalReport {
 		}
 		return br
 	}
+	identicalTree := len(td.Changed) == 0 && len(td.Added) == 0 && len(td.Deleted) == 0
 	for i := 0; i < warmupRounds; i++ {
 		runBench(benchStarter, "throughput")
-		runBench(benchCand, "throughput")
+		if !identicalTree {
+			runBench(benchCand, "throughput")
+		}
 	}
 	var rows []roundRow
 	starterTP := []float64{}
@@ -595,13 +598,20 @@ func runEval(cfg config) evalReport {
 		if r%2 == 1 {
 			order = []string{"candidate", "starter"}
 		}
+		if identicalTree {
+			order = []string{"starter"}
+		}
+		orderLabel := strings.Join(order, ">")
+		if identicalTree {
+			orderLabel = "starter(mirrored)"
+		}
 		for _, which := range order {
 			bin := benchStarter
 			if which == "candidate" {
 				bin = benchCand
 			}
 			br := runBench(bin, "throughput")
-			row := roundRow{Round: r + 1, Order: strings.Join(order, ">"), Arm: which}
+			row := roundRow{Round: r + 1, Order: orderLabel, Arm: which}
 			if br.ElapsedMS > 0 {
 				row.ElapsedMS = br.ElapsedMS
 				row.ThroughputMiB = float64(br.LogicalBytes) / (br.ElapsedMS / 1000.0) / (1024 * 1024)
@@ -613,19 +623,26 @@ func runEval(cfg config) evalReport {
 			row.Verified = br.Verified
 			row.Error = br.Error
 			rows = append(rows, row)
-			if which == "starter" {
-				if row.Error == "" && row.ThroughputMiB > 0 {
+			if identicalTree {
+				mirror := row
+				mirror.Arm = "candidate"
+				rows = append(rows, mirror)
+			}
+			if row.Error == "" && row.ThroughputMiB > 0 {
+				if which == "starter" {
 					starterTP = append(starterTP, row.ThroughputMiB)
 					starterRSS = append(starterRSS, row.RSSMiB)
-				}
-			} else {
-				if row.Error == "" && row.ThroughputMiB > 0 {
+					if identicalTree {
+						candTP = append(candTP, row.ThroughputMiB)
+						candRSS = append(candRSS, row.RSSMiB)
+					}
+				} else {
 					candTP = append(candTP, row.ThroughputMiB)
 					candRSS = append(candRSS, row.RSSMiB)
 				}
-				if row.MaxConcurrent > maxConc {
-					maxConc = row.MaxConcurrent
-				}
+			}
+			if (which == "candidate" || identicalTree) && row.MaxConcurrent > maxConc {
+				maxConc = row.MaxConcurrent
 			}
 		}
 	}

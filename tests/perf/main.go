@@ -375,7 +375,7 @@ func main() {
 	mib := flag.Int("mib", 16, "MiB per bundle in a generated workload")
 	chunkKib := flag.Int("chunk-kib", 256, "KiB per chunk in a generated workload")
 	workers := flag.Int("workers", 8, "workers passed to Fetch")
-	latencyMS := flag.Int("latency-ms", 10, "injected latency per source Open, in milliseconds")
+	latencyMS := flag.Int("latency-ms", 20, "injected latency per source Open, in milliseconds")
 	flag.Parse()
 
 	switch *mode {

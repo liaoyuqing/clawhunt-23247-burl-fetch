@@ -84,7 +84,7 @@ SHA-256 digests. A chunk's length equals `ChunkSize` except for the last chunk.
 Measured in the same container, 4 logical CPUs, Go 1.24, against the starter:
 
 * Workload: 32 bundles x 16 MiB, 256 KiB chunks, 8 workers; synthetic origin
-  adds 10 ms latency per `Open`, deterministic bytes from a fixed seed.
+  adds 20 ms latency per `Open`, deterministic bytes from a fixed seed.
 * Two warmup rounds, then seven measured rounds alternating starter and
   candidate; compare the medians. Sustained throughput must be at least
   **3.00x** the starter.

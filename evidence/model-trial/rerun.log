@@ -8,5 +8,5 @@ event log ended with EXIT_TRIAL=0.
 
 Key fields from score.json:
 gate=pass, score=100, code_quality=20/20, test_quality=20/20, modification_scope=15/15, code_style=10/10, performance=35/35,
-functional=16/16, throughput_ratio=5.05, extra_ratio=0, candidate_peak_rss_mib=27.18, candidate_max_concurrent=8,
+functional=16/16, throughput_ratio=5.74, candidate_median_mib_s=58.54, starter_median_mib_s=10.20, extra_ratio=0, candidate_peak_rss_mib=26.41, candidate_max_concurrent=8,
 test_quality mutant rejection=3/3, blocking triggered=none.

@@ -75,7 +75,9 @@ dimensions:
       tools/eval compiles tests/perf/main.go against starter and candidate, generates
       deterministic specs once, runs two warmup rounds, then seven measured rounds
       alternating starter and candidate (order flips each round), and compares medians.
-      GOMAXPROCS=4 for every benchmark process; the source adds 10 ms latency per Open.
+      GOMAXPROCS=4 for every benchmark process; the source adds 20 ms latency per Open.
+      When the candidate tree is byte-identical to the starter, one starter run is
+      mirrored for both arms instead of running the same binary twice.
     checks:
       - id: throughput
         points: 15

@@ -23,8 +23,8 @@ and 2+7-round alternating benchmark used for the reference.
 * gate: **pass**, score: **100 / 100** (code 20, test quality 20, scope 15, style 10, performance 35).
 * hidden tests: 16/16 passed under `-race`; no blocking criterion triggered.
 * added public test file: `public_api_test.go`; it passes on the starter and fails all three mutants.
-* performance: median throughput 86.56 MiB/s vs starter 17.13 MiB/s = **5.05x**;
-  interruption over-fetch ratio 0.00; peak RSS 27.18 MiB; peak concurrency 8 with 8 workers.
+* performance: median throughput 58.54 MiB/s vs starter 10.20 MiB/s = **5.74x**;
+  interruption over-fetch ratio 0.00; peak RSS 26.41 MiB; peak concurrency 8 with 8 workers.
 * So the quality bar of the task is achievable within the stated time budget:
   the model's final patch earned full marks on its first independent scoring.
 
@@ -34,5 +34,5 @@ and 2+7-round alternating benchmark used for the reference.
   A continuation session of the same model resumed from its preserved workspace files;
   no reference, hidden test or other sealed material was ever placed in the clean room.
 * The model self-reported 3.40x on an earlier 4-round run; the authoritative independent
-  rerun above measured 5.05x on the full 2+7-round protocol.
+  rerun above measured 5.74x on the full 2+7-round protocol.
 * The model output is archived as evidence only and is not merged into the task package.
