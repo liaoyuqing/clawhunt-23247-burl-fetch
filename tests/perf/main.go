@@ -27,28 +27,28 @@ import (
 var errInjected = errors.New("bench origin injected interruption")
 
 type specFile struct {
-	BaseSeed    uint64           `json:"base_seed"`
-	Bundles     int              `json:"bundles"`
-	BundleBytes int64            `json:"bundle_bytes"`
-	ChunkBytes  int64            `json:"chunk_bytes"`
-	Seeds       []uint64         `json:"seeds"`
+	BaseSeed    uint64            `json:"base_seed"`
+	Bundles     int               `json:"bundles"`
+	BundleBytes int64             `json:"bundle_bytes"`
+	ChunkBytes  int64             `json:"chunk_bytes"`
+	Seeds       []uint64          `json:"seeds"`
 	Specs       []burl.BundleSpec `json:"specs"`
 }
 
 type result struct {
-	Mode            string  `json:"mode"`
-	ElapsedMS       float64 `json:"elapsed_ms"`
-	LogicalBytes    int64   `json:"logical_bytes"`
-	ServedBytes     int64   `json:"served_bytes"`
-	ExtraRatio      float64 `json:"extra_ratio"`
-	Opens           int64   `json:"opens"`
-	MaxConcurrent   int64   `json:"max_concurrent"`
-	RSSBytes        int64   `json:"rss_bytes"`
-	Workers         int     `json:"workers"`
-	Bundles         int     `json:"bundles"`
-	Attempts        int     `json:"attempts"`
-	Verified        bool    `json:"verified"`
-	Error           string  `json:"error,omitempty"`
+	Mode          string  `json:"mode"`
+	ElapsedMS     float64 `json:"elapsed_ms"`
+	LogicalBytes  int64   `json:"logical_bytes"`
+	ServedBytes   int64   `json:"served_bytes"`
+	ExtraRatio    float64 `json:"extra_ratio"`
+	Opens         int64   `json:"opens"`
+	MaxConcurrent int64   `json:"max_concurrent"`
+	RSSBytes      int64   `json:"rss_bytes"`
+	Workers       int     `json:"workers"`
+	Bundles       int     `json:"bundles"`
+	Attempts      int     `json:"attempts"`
+	Verified      bool    `json:"verified"`
+	Error         string  `json:"error,omitempty"`
 }
 
 func bpMix(x uint64) uint64 {
