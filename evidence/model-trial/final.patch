@@ -1,0 +1,1607 @@
+diff --git a/chunks.go b/chunks.go
+new file mode 100644
+index 0000000..200798f
+--- /dev/null
++++ b/chunks.go
+@@ -0,0 +1,163 @@
++package burl
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"fmt"
++	"io"
++	"os"
++	"sync"
++	"time"
++)
++
++const (
++	// One initial attempt plus at least three retries for transient failures
++	// (including a chunk whose bytes are corrupt on first delivery).
++	chunkMaxAttempts   = 4
++	chunkRetryBaseWait = 2 * time.Millisecond
++	chunkRetryMaxWait  = 50 * time.Millisecond
++)
++
++// chunkFetchEnv holds everything a chunk read needs. sem is the hard bound on
++// concurrent Source.Open/read streams: every attempt holds one slot from Open
++// until the stream is closed, including reads made outside the worker pool.
++type chunkFetchEnv struct {
++	spec BundleSpec
++	src  Source
++	data *os.File
++	sem  chan struct{}
++	pool sync.Pool
++}
++
++func (e *chunkFetchEnv) buffer(n int64) []byte {
++	if v := e.pool.Get(); v != nil {
++		b := v.([]byte)
++		if int64(cap(b)) >= n {
++			return b[:n]
++		}
++		e.pool.Put(b)
++	}
++	return make([]byte, n)
++}
++
++func (e *chunkFetchEnv) release(b []byte) {
++	if b == nil {
++		return
++	}
++	e.pool.Put(b[:0])
++}
++
++// fetch reads one chunk, retrying transient source and integrity failures. A
++// permanent failure is returned after all attempts.
++func (e *chunkFetchEnv) fetch(ctx context.Context, index int) ([]byte, error) {
++	ch := e.spec.Chunks[index]
++	var lastErr error
++	for attempt := 0; attempt < chunkMaxAttempts; attempt++ {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		buf, err := e.attempt(ctx, ch)
++		if err == nil {
++			return buf, nil
++		}
++		lastErr = err
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		if attempt+1 < chunkMaxAttempts {
++			delay := chunkRetryBaseWait << attempt
++			if delay > chunkRetryMaxWait {
++				delay = chunkRetryMaxWait
++			}
++			if !sleepCtx(ctx, delay) {
++				return nil, ctx.Err()
++			}
++		}
++	}
++	if lastErr == nil {
++		lastErr = fmt.Errorf("%w: chunk %d", ErrShortRead, ch.Index)
++	}
++	return nil, lastErr
++}
++
++// attempt performs one bounded Open/read/verify/record cycle. A chunk is only
++// persisted after the full declared length has been read and its digest
++// checked; arbitrary short reads from the source are handled by io.ReadFull.
++func (e *chunkFetchEnv) attempt(ctx context.Context, ch ChunkSpec) ([]byte, error) {
++	select {
++	case e.sem <- struct{}{}:
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	}
++	defer func() { <-e.sem }()
++
++	rc, err := e.src.Open(ctx, e.spec.Name, ch.Offset, ch.Length)
++	if err != nil {
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		return nil, fmt.Errorf("burl: open chunk %d: %w", ch.Index, err)
++	}
++	buf := e.buffer(ch.Length)
++	n, readErr := readFullContext(ctx, rc, buf)
++	if readErr != nil {
++		e.release(buf)
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		return nil, fmt.Errorf("%w: chunk %d: %w", ErrShortRead, ch.Index, readErr)
++	}
++	sum := sha256.Sum256(buf[:n])
++	if hex.EncodeToString(sum[:]) != ch.SHA256 {
++		e.release(buf)
++		return nil, fmt.Errorf("%w: chunk %d", ErrChecksum, ch.Index)
++	}
++	// Only fully verified bytes are recorded in the hidden data file. Resume
++	// state is an optimization, so two verified chunks may race to write the
++	// same range; both hold identical bytes.
++	if _, err := e.data.WriteAt(buf[:n], ch.Offset); err != nil {
++		e.release(buf)
++		if ctx.Err() != nil {
++			return nil, ctx.Err()
++		}
++		return nil, fmt.Errorf("burl: store chunk %d: %w", ch.Index, err)
++	}
++	if err := ctx.Err(); err != nil {
++		e.release(buf)
++		return nil, err
++	}
++	return buf[:n], nil
++}
++
++func sleepCtx(ctx context.Context, d time.Duration) bool {
++	t := time.NewTimer(d)
++	defer t.Stop()
++	select {
++	case <-ctx.Done():
++		return false
++	case <-t.C:
++		return true
++	}
++}
++
++// readFullContext reads the whole buffer while watching for cancellation. Some
++// source streams block in Read ignoring the context they were opened with;
++// closing the stream on cancellation unblocks them so Fetch stops promptly.
++// The stream is always closed exactly once before this helper returns.
++func readFullContext(ctx context.Context, rc io.ReadCloser, buf []byte) (int, error) {
++	var once sync.Once
++	closed := make(chan struct{})
++	closeStream := func() {
++		once.Do(func() {
++			_ = rc.Close()
++			close(closed)
++		})
++	}
++	stop := context.AfterFunc(ctx, closeStream)
++	n, err := io.ReadFull(rc, buf)
++	stop()
++	closeStream()
++	<-closed
++	return n, err
++}
+diff --git a/fetch.go b/fetch.go
+index 5ed66c1..494328d 100644
+--- a/fetch.go
++++ b/fetch.go
+@@ -4,12 +4,12 @@ import (
+ 	"context"
+ 	"crypto/sha256"
+ 	"encoding/hex"
+-	"encoding/json"
+ 	"fmt"
+ 	"io"
+ 	"os"
+ 	"path/filepath"
+-	"time"
++	"reflect"
++	"sync"
+ )
+ 
+ // Source is the only way Fetch may obtain bundle bytes. Open returns a stream
+@@ -31,18 +31,15 @@ type Receipt struct {
+ }
+ 
+ const (
+-	maxAttempts   = 3
+-	retryDelay    = 2 * time.Millisecond
+ 	dataSuffix    = ".burl"
+ 	receiptSuffix = ".receipt.json"
+-	stateDirName  = ".burl-state"
+ )
+ 
+ func validateFetchArgs(spec BundleSpec, src Source, dir string, workers int) error {
+ 	if err := spec.Validate(); err != nil {
+ 		return err
+ 	}
+-	if src == nil {
++	if isNilSource(src) {
+ 		return fmt.Errorf("burl: nil source")
+ 	}
+ 	if dir == "" {
+@@ -54,10 +51,25 @@ func validateFetchArgs(spec BundleSpec, src Source, dir string, workers int) err
+ 	return nil
+ }
+ 
++// isNilSource also detects typed nil pointers stored in the Source interface,
++// so a nil source can never panic inside Fetch.
++func isNilSource(src Source) bool {
++	if src == nil {
++		return true
++	}
++	v := reflect.ValueOf(src)
++	switch v.Kind() {
++	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
++		return v.IsNil()
++	default:
++		return false
++	}
++}
++
+ // Fetch retrieves one bundle from src and publishes <dir>/<name>.burl plus
+-// <dir>/<name>.receipt.json. The starting implementation verifies every
+-// chunk, then the whole bundle, and only then writes the result. It is
+-// correct but completely serial and does not persist resumable progress.
++// <dir>/<name>.receipt.json. Chunks are fetched, verified and recorded in a
++// hidden resume data file as they complete. The data file is renamed into
++// place only after the whole-bundle digest has been verified.
+ func Fetch(ctx context.Context, spec BundleSpec, src Source, dir string, workers int) (*Receipt, error) {
+ 	if err := validateFetchArgs(spec, src, dir, workers); err != nil {
+ 		return nil, err
+@@ -68,119 +80,366 @@ func Fetch(ctx context.Context, spec BundleSpec, src Source, dir string, workers
+ 	if err := os.MkdirAll(dir, 0o755); err != nil {
+ 		return nil, err
+ 	}
+-	data := make([]byte, 0, spec.Size)
+-	for _, ch := range spec.Chunks {
+-		buf, err := readChunk(ctx, spec.Name, ch, src)
+-		if err != nil {
++
++	// Idempotent refetch: a still-valid published bundle already proves that
++	// every chunk and the whole-bundle digest match the manifest. Reusing it
++	// needs no source requests at all.
++	dataPath := filepath.Join(dir, spec.Name+dataSuffix)
++	valid, err := publishedBundleValid(ctx, dataPath, spec)
++	if err != nil {
++		return nil, err
++	}
++	if valid {
++		if err := ctx.Err(); err != nil {
+ 			return nil, err
+ 		}
+-		data = append(data, buf...)
+-	}
+-	sum := sha256.Sum256(data)
+-	if hex.EncodeToString(sum[:]) != spec.SHA256 {
+-		return nil, fmt.Errorf("%w: bundle %s", ErrChecksum, spec.Name)
+-	}
+-	if err := publishFile(dir, spec.Name+dataSuffix, data); err != nil {
+-		return nil, err
++		receipt := &Receipt{
++			Name:          spec.Name,
++			Size:          spec.Size,
++			SHA256:        spec.SHA256,
++			Workers:       workers,
++			Chunks:        len(spec.Chunks),
++			ResumedChunks: len(spec.Chunks),
++		}
++		if err := publishReceipt(dir, spec.Name, receipt); err != nil {
++			return nil, err
++		}
++		cleanupBundleState(dir, spec.Name)
++		return receipt, nil
+ 	}
+-	receipt := &Receipt{Name: spec.Name, Size: spec.Size, SHA256: spec.SHA256, Workers: workers, Chunks: len(spec.Chunks)}
+-	if err := publishReceipt(dir, spec.Name, receipt); err != nil {
++
++	state, err := openBundleState(ctx, dir, spec)
++	if err != nil {
+ 		return nil, err
+ 	}
+-	return receipt, nil
++	return fetchAndPublish(ctx, spec, src, dir, workers, state)
+ }
+ 
+-func readChunk(ctx context.Context, name string, ch ChunkSpec, src Source) ([]byte, error) {
+-	var lastErr error
+-	for attempt := 0; attempt < maxAttempts; attempt++ {
++// publishedBundleValid reports whether path already holds exactly the bundle
++// bytes described by spec. Both every chunk digest and the whole-bundle digest
++// are checked, streaming through a small buffer.
++func publishedBundleValid(ctx context.Context, path string, spec BundleSpec) (bool, error) {
++	f, err := os.Open(path)
++	if err != nil {
++		return false, nil
++	}
++	defer f.Close()
++	info, err := f.Stat()
++	if err != nil || !info.Mode().IsRegular() || info.Size() != spec.Size {
++		return false, nil
++	}
++	whole := sha256.New()
++	for _, ch := range spec.Chunks {
+ 		if err := ctx.Err(); err != nil {
+-			return nil, err
+-		}
+-		buf, err := readChunkOnce(ctx, name, ch, src)
+-		if err == nil {
+-			return buf, nil
++			return false, err
+ 		}
+-		lastErr = err
+-		if ctx.Err() != nil {
+-			return nil, ctx.Err()
++		chunk := sha256.New()
++		if _, err := io.CopyN(io.MultiWriter(whole, chunk), f, ch.Length); err != nil {
++			return false, nil
+ 		}
+-		if !sleepCtx(ctx, retryDelay) {
+-			return nil, ctx.Err()
++		if hex.EncodeToString(chunk.Sum(nil)) != ch.SHA256 {
++			return false, nil
+ 		}
+ 	}
+-	return nil, lastErr
++	return hex.EncodeToString(whole.Sum(nil)) == spec.SHA256, nil
+ }
+ 
+-func readChunkOnce(ctx context.Context, name string, ch ChunkSpec, src Source) ([]byte, error) {
+-	rc, err := src.Open(ctx, name, ch.Offset, ch.Length)
++type chunkResult struct {
++	index int
++	data  []byte
++	err   error
++}
++
++// fetchAndPublish runs a bounded pipeline: up to workers source streams are
++// open at once, each verified chunk is recorded at its final offset in the
++// hidden data file, and a single assembler hashes chunks in manifest order so
++// fetching, verification and writing overlap. Memory stays proportional to the
++// number of workers times the chunk size, never the whole bundle.
++func fetchAndPublish(ctx context.Context, spec BundleSpec, src Source, dir string, workers int, state *bundleState) (*Receipt, error) {
++	dataFile, err := os.OpenFile(state.dataPath, os.O_RDWR, 0o600)
+ 	if err != nil {
++		// A concurrent call may have cleaned the state directory up. Start
++		// from a fresh data file and fetch every chunk again.
++		dataFile, err = os.OpenFile(state.dataPath, os.O_RDWR|os.O_CREATE, 0o600)
++		if err != nil {
++			return nil, err
++		}
++		for i := range state.have {
++			state.have[i] = false
++		}
++		state.resumed = 0
++		if err := dataFile.Truncate(spec.Size); err != nil {
++			dataFile.Close()
++			return nil, err
++		}
++	}
++	dataClosed := false
++	// On failure or cancellation the hidden state (and its data file) stays
++	// behind so a later call can resume from the verified chunks.
++	defer func() {
++		if !dataClosed {
++			dataFile.Close()
++		}
++	}()
++
++	// openBundleState normalises the data file size. If another call changed it
++	// in between, previously validated ranges are no longer trustworthy.
++	if info, err := dataFile.Stat(); err != nil {
+ 		return nil, err
++	} else if info.Size() != spec.Size {
++		for i := range state.have {
++			state.have[i] = false
++		}
++		state.resumed = 0
++		if err := dataFile.Truncate(spec.Size); err != nil {
++			return nil, err
++		}
+ 	}
+-	defer rc.Close()
+-	buf := make([]byte, ch.Length)
+-	if _, err := io.ReadFull(rc, buf); err != nil {
+-		return nil, fmt.Errorf("%w: chunk %d: %v", ErrShortRead, ch.Index, err)
++
++	workerCount := workers
++	if workerCount > len(spec.Chunks) {
++		workerCount = len(spec.Chunks)
+ 	}
+-	sum := sha256.Sum256(buf)
+-	if hex.EncodeToString(sum[:]) != ch.SHA256 {
+-		return nil, fmt.Errorf("%w: chunk %d", ErrChecksum, ch.Index)
++	if workerCount < 1 {
++		workerCount = 1
+ 	}
+-	return buf, nil
+-}
++	sem := make(chan struct{}, workerCount)
++	env := &chunkFetchEnv{spec: spec, src: src, data: dataFile, sem: sem}
++	// window bounds how many not-yet-assembled chunks may be ahead of the
++	// in-order assembler. Together with the worker limit this keeps memory
++	// proportional to workers * chunk size even when early chunks are slow and
++	// later ones finish out of order.
++	window := make(chan struct{}, 2*workerCount)
+ 
+-func sleepCtx(ctx context.Context, d time.Duration) bool {
+-	t := time.NewTimer(d)
+-	defer t.Stop()
+-	select {
+-	case <-ctx.Done():
+-		return false
+-	case <-t.C:
+-		return true
++	fetchCtx, cancel := context.WithCancel(ctx)
++	defer cancel()
++
++	var (
++		wg       sync.WaitGroup
++		errOnce  sync.Once
++		firstErr error
++	)
++	setErr := func(err error) {
++		if err == nil {
++			return
++		}
++		errOnce.Do(func() {
++			firstErr = err
++			cancel()
++		})
+ 	}
+-}
+ 
+-func publishReceipt(dir, name string, receipt *Receipt) error {
+-	b, err := json.MarshalIndent(receipt, "", "  ")
+-	if err != nil {
+-		return err
++	pending := make([]int, 0, len(spec.Chunks))
++	for i := range spec.Chunks {
++		if !state.have[i] {
++			pending = append(pending, i)
++		}
+ 	}
+-	b = append(b, '\n')
+-	return publishFile(dir, name+receiptSuffix, b)
+-}
+ 
+-// publishFile writes data to a hidden temporary file, syncs it, and renames
+-// it over the destination so readers never observe a partial file.
+-func publishFile(dir, name string, data []byte) error {
+-	tmp, err := os.CreateTemp(dir, ".burl-tmp-*")
+-	if err != nil {
+-		return err
++	var jobs chan int
++	var results chan chunkResult
++	if len(pending) > 0 {
++		jobs = make(chan int)
++		results = make(chan chunkResult)
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			defer close(jobs)
++			for _, idx := range pending {
++				select {
++				case window <- struct{}{}:
++				case <-fetchCtx.Done():
++					return
++				}
++				select {
++				case jobs <- idx:
++				case <-fetchCtx.Done():
++					return
++				}
++			}
++		}()
++		pool := workerCount
++		if pool > len(pending) {
++			pool = len(pending)
++		}
++		for w := 0; w < pool; w++ {
++			wg.Add(1)
++			go func() {
++				defer wg.Done()
++				for idx := range jobs {
++					data, err := env.fetch(fetchCtx, idx)
++					if err != nil {
++						setErr(err)
++						return
++					}
++					select {
++					case results <- chunkResult{index: idx, data: data}:
++					case <-fetchCtx.Done():
++						env.release(data)
++						setErr(fetchCtx.Err())
++						return
++					}
++				}
++			}()
++		}
+ 	}
+-	tmpName := tmp.Name()
+-	cleanup := func() {
+-		tmp.Close()
+-		os.Remove(tmpName)
++
++	// Single assembler: chunks are hashed in manifest order. Out-of-order
++	// results are buffered and released as soon as their turn comes.
++	h := sha256.New()
++	buffered := make(map[int][]byte)
++	resumed := state.resumed
++	next := 0
++	for next < len(spec.Chunks) {
++		if err := ctx.Err(); err != nil {
++			setErr(err)
++			break
++		}
++		if fetchCtx.Err() != nil {
++			break
++		}
++		ch := spec.Chunks[next]
++		if state.have[next] {
++			buf := env.buffer(ch.Length)
++			n, rerr := dataFile.ReadAt(buf, ch.Offset)
++			if rerr == nil && int64(n) == ch.Length {
++				h.Write(buf[:n])
++				env.release(buf)
++				next++
++				continue
++			}
++			env.release(buf)
++			// The verified range changed or disappeared since the state was
++			// scanned; fetch it again through the bounded stream semaphore.
++			resumed--
++			data, ferr := env.fetch(fetchCtx, next)
++			if ferr != nil {
++				setErr(ferr)
++				break
++			}
++			h.Write(data)
++			env.release(data)
++			next++
++			continue
++		}
++		if data, ok := buffered[next]; ok {
++			delete(buffered, next)
++			h.Write(data)
++			env.release(data)
++			<-window
++			next++
++			continue
++		}
++		select {
++		case res := <-results:
++			if res.err != nil {
++				setErr(res.err)
++			} else {
++				if res.index == next {
++					h.Write(res.data)
++					env.release(res.data)
++					<-window
++					next++
++					continue
++				}
++				buffered[res.index] = res.data
++			}
++		case <-fetchCtx.Done():
++		}
+ 	}
+-	if _, err := tmp.Write(data); err != nil {
+-		cleanup()
+-		return err
++
++	assembledAll := next == len(spec.Chunks)
++
++	// Stop producers and drain them so no goroutine outlives Fetch even when
++	// the caller cancelled or a worker failed early.
++	cancel()
++	drained := make(chan struct{})
++	go func() {
++		wg.Wait()
++		close(drained)
++	}()
++	for {
++		select {
++		case res := <-results:
++			if res.data != nil {
++				env.release(res.data)
++			}
++		case <-drained:
++			goto drainedAll
++		}
+ 	}
+-	if err := tmp.Sync(); err != nil {
+-		cleanup()
+-		return err
++drainedAll:
++	for _, data := range buffered {
++		env.release(data)
+ 	}
+-	if err := tmp.Close(); err != nil {
+-		os.Remove(tmpName)
+-		return err
++
++	if err := ctx.Err(); err != nil {
++		return nil, err
+ 	}
+-	dest := filepath.Join(dir, name)
+-	if err := os.Rename(tmpName, dest); err != nil {
+-		if rmErr := os.Remove(dest); rmErr == nil {
+-			if err2 := os.Rename(tmpName, dest); err2 == nil {
+-				return nil
+-			}
++	if !assembledAll {
++		if firstErr != nil {
++			return nil, firstErr
+ 		}
+-		os.Remove(tmpName)
+-		return err
++		return nil, fmt.Errorf("burl: fetch interrupted")
+ 	}
+-	return nil
++
++	if got := hex.EncodeToString(h.Sum(nil)); got != spec.SHA256 {
++		return nil, fmt.Errorf("%w: bundle %s", ErrChecksum, spec.Name)
++	}
++
++	receipt := &Receipt{
++		Name:          spec.Name,
++		Size:          spec.Size,
++		SHA256:        spec.SHA256,
++		Workers:       workers,
++		Chunks:        len(spec.Chunks),
++		ResumedChunks: resumed,
++	}
++	if receipt.ResumedChunks < 0 {
++		receipt.ResumedChunks = 0
++	}
++	receiptData, err := marshalReceipt(receipt)
++	if err != nil {
++		return nil, err
++	}
++
++	// The data file and the receipt can be synced concurrently; both must be
++	// durable before either is renamed into its final, visible name.
++	dataSync := make(chan error, 1)
++	go func() { dataSync <- dataFile.Sync() }()
++	receiptTmp, receiptErr := writeFileAtomicTemp(dir, ".burl-receipt-*", receiptData)
++	dataSyncErr := <-dataSync
++	if receiptErr != nil {
++		return nil, receiptErr
++	}
++	if dataSyncErr != nil {
++		os.Remove(receiptTmp)
++		return nil, dataSyncErr
++	}
++	receiptPublished := false
++	defer func() {
++		if !receiptPublished {
++			os.Remove(receiptTmp)
++		}
++	}()
++
++	if err := dataFile.Close(); err != nil {
++		return nil, err
++	}
++	dataClosed = true
++
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	// The data file becomes visible strictly after the whole-bundle digest has
++	// been verified. Both publishes are same-directory renames of synced files.
++	if err := replaceFile(state.dataPath, filepath.Join(dir, spec.Name+dataSuffix)); err != nil {
++		return nil, err
++	}
++	if err := replaceFile(receiptTmp, filepath.Join(dir, spec.Name+receiptSuffix)); err != nil {
++		return nil, err
++	}
++	receiptPublished = true
++	cleanupBundleState(dir, spec.Name)
++	return receipt, nil
+ }
+diff --git a/public_api_test.go b/public_api_test.go
+new file mode 100644
+index 0000000..d82fe87
+--- /dev/null
++++ b/public_api_test.go
+@@ -0,0 +1,628 @@
++package burl_test
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"burl"
++)
++
++func trialBuildSpec(t *testing.T, name string, data []byte, chunkSize int) burl.BundleSpec {
++	t.Helper()
++	spec := burl.BundleSpec{Name: name, Size: int64(len(data)), ChunkSize: int64(chunkSize)}
++	whole := sha256.Sum256(data)
++	spec.SHA256 = hex.EncodeToString(whole[:])
++	for off := 0; off < len(data); off += chunkSize {
++		end := off + chunkSize
++		if end > len(data) {
++			end = len(data)
++		}
++		sum := sha256.Sum256(data[off:end])
++		spec.Chunks = append(spec.Chunks, burl.ChunkSpec{
++			Index:  len(spec.Chunks),
++			Offset: int64(off),
++			Length: int64(end - off),
++			SHA256: hex.EncodeToString(sum[:]),
++		})
++	}
++	if err := spec.Validate(); err != nil {
++		t.Fatalf("test manifest is invalid: %v", err)
++	}
++	return spec
++}
++
++func trialPayload(n int, seed byte) []byte {
++	b := make([]byte, n)
++	for i := range b {
++		b[i] = byte(i*31) ^ seed
++	}
++	return b
++}
++
++func trialRange(data []byte, off, length int64) []byte {
++	if off < 0 || off >= int64(len(data)) {
++		return nil
++	}
++	end := off + length
++	if end > int64(len(data)) {
++		end = int64(len(data))
++	}
++	return data[off:end]
++}
++
++// trialMemSource serves the whole bundle without artificial latency.
++type trialMemSource struct {
++	data []byte
++}
++
++func (s *trialMemSource) Open(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	return io.NopCloser(bytes.NewReader(trialRange(s.data, off, length))), nil
++}
++
++// trialFailSource permanently fails every Open.
++type trialFailSource struct{}
++
++func (trialFailSource) Open(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	return nil, errors.New("trial: origin unavailable")
++}
++
++// trialShortSource returns at most limit bytes per Read.
++type trialShortSource struct {
++	data  []byte
++	limit int
++	mu    sync.Mutex
++	opens int
++}
++
++func (s *trialShortSource) Open(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	s.mu.Lock()
++	s.opens++
++	s.mu.Unlock()
++	return &trialShortReader{data: trialRange(s.data, off, length), limit: s.limit}, nil
++}
++
++type trialShortReader struct {
++	data  []byte
++	limit int
++	pos   int
++}
++
++func (r *trialShortReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := len(p)
++	if r.limit > 0 && n > r.limit {
++		n = r.limit
++	}
++	if rem := len(r.data) - r.pos; n > rem {
++		n = rem
++	}
++	if n == 0 {
++		return 0, io.EOF
++	}
++	copy(p[:n], r.data[r.pos:r.pos+n])
++	r.pos += n
++	return n, nil
++}
++
++func (r *trialShortReader) Close() error { return nil }
++
++// trialTrackingSource counts concurrent Open/read streams and their peaks.
++type trialTrackingSource struct {
++	data      []byte
++	delay     time.Duration
++	mu        sync.Mutex
++	opens     int
++	active    int
++	maxActive int
++	closed    int
++}
++
++func (s *trialTrackingSource) Open(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	s.mu.Lock()
++	s.opens++
++	s.active++
++	if s.active > s.maxActive {
++		s.maxActive = s.active
++	}
++	s.mu.Unlock()
++	if s.delay > 0 {
++		timer := time.NewTimer(s.delay)
++		select {
++		case <-ctx.Done():
++			timer.Stop()
++			s.release()
++			return nil, ctx.Err()
++		case <-timer.C:
++		}
++	}
++	if err := ctx.Err(); err != nil {
++		s.release()
++		return nil, err
++	}
++	return &trialTrackingReader{src: s, data: trialRange(s.data, off, length)}, nil
++}
++
++func (s *trialTrackingSource) release() {
++	s.mu.Lock()
++	s.active--
++	s.closed++
++	s.mu.Unlock()
++}
++
++func (s *trialTrackingSource) snapshot() (opens, active, maxActive, closed int) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.opens, s.active, s.maxActive, s.closed
++}
++
++type trialTrackingReader struct {
++	src  *trialTrackingSource
++	data []byte
++	pos  int
++	once sync.Once
++}
++
++func (r *trialTrackingReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := copy(p, r.data[r.pos:])
++	r.pos += n
++	return n, nil
++}
++
++func (r *trialTrackingReader) Close() error {
++	r.once.Do(r.src.release)
++	return nil
++}
++
++// trialCancelSource cancels the call when the at-th Open is reached.
++type trialCancelSource struct {
++	data   []byte
++	cancel context.CancelFunc
++	at     int64
++	mu     sync.Mutex
++	opens  int64
++}
++
++func (s *trialCancelSource) Open(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	s.mu.Lock()
++	s.opens++
++	n := s.opens
++	s.mu.Unlock()
++	if n >= s.at {
++		s.cancel()
++		return nil, ctx.Err()
++	}
++	return io.NopCloser(bytes.NewReader(trialRange(s.data, off, length))), nil
++}
++
++// trialFlakySource corrupts its first corruptOpens responses and fails its
++// next failOpens opens with a plain error.
++type trialFlakySource struct {
++	data         []byte
++	corruptOpens int
++	failOpens    int
++	mu           sync.Mutex
++	opens        int
++}
++
++func (s *trialFlakySource) Open(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	s.mu.Lock()
++	s.opens++
++	n := s.opens
++	s.mu.Unlock()
++	switch {
++	case n <= s.corruptOpens:
++		bad := append([]byte(nil), trialRange(s.data, off, length)...)
++		if len(bad) > 0 {
++			bad[0] ^= 0xff
++		}
++		return io.NopCloser(bytes.NewReader(bad)), nil
++	case n <= s.corruptOpens+s.failOpens:
++		return nil, errors.New("trial: transient open failure")
++	default:
++		return io.NopCloser(bytes.NewReader(trialRange(s.data, off, length))), nil
++	}
++}
++
++func trialReadArtifact(t *testing.T, dir, name string) []byte {
++	t.Helper()
++	b, err := os.ReadFile(filepath.Join(dir, name))
++	if err != nil {
++		t.Fatalf("read %s: %v", name, err)
++	}
++	return b
++}
++
++func trialAssertNoPublished(t *testing.T, dir, name string) {
++	t.Helper()
++	for _, suffix := range []string{".burl", ".receipt.json"} {
++		if _, err := os.Stat(filepath.Join(dir, name+suffix)); !errors.Is(err, fs.ErrNotExist) {
++			t.Fatalf("unexpected published artifact %s%s (stat err: %v)", name, suffix, err)
++		}
++	}
++}
++
++func trialAssertPublishedData(t *testing.T, dir string, spec burl.BundleSpec, want []byte) {
++	t.Helper()
++	got := trialReadArtifact(t, dir, spec.Name+".burl")
++	if !bytes.Equal(got, want) {
++		t.Fatalf("published data (%d bytes) differs from the source (%d bytes)", len(got), len(want))
++	}
++	rb := trialReadArtifact(t, dir, spec.Name+".receipt.json")
++	var parsed burl.Receipt
++	if err := json.Unmarshal(rb, &parsed); err != nil {
++		t.Fatalf("receipt is not valid JSON: %v", err)
++	}
++	if parsed.Name != spec.Name || parsed.Size != spec.Size || parsed.SHA256 != spec.SHA256 || parsed.Chunks != len(spec.Chunks) {
++		t.Fatalf("unexpected receipt: %+v", parsed)
++	}
++}
++
++// trialCorruptStateFiles flips the first byte of every reasonably large file
++// below a dot-prefixed top-level name. Completion markers and manifests are
++// normally small, while persisted chunk data is not, so a resumer that trusts
++// progress markers instead of re-verifying bytes will publish corrupt data.
++func trialCorruptStateFiles(t *testing.T, dir string, minSize int64) int {
++	t.Helper()
++	corrupted := 0
++	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
++		if walkErr != nil {
++			return walkErr
++		}
++		if d.IsDir() {
++			return nil
++		}
++		rel, err := filepath.Rel(dir, path)
++		if err != nil {
++			return nil
++		}
++		first := rel
++		if i := strings.Index(rel, string(filepath.Separator)); i >= 0 {
++			first = rel[:i]
++		}
++		if !strings.HasPrefix(first, ".") {
++			return nil
++		}
++		info, err := d.Info()
++		if err != nil || info.Size() < minSize {
++			return nil
++		}
++		f, err := os.OpenFile(path, os.O_RDWR, 0)
++		if err != nil {
++			return nil
++		}
++		defer f.Close()
++		var b [1]byte
++		if _, err := f.ReadAt(b[:], 0); err == nil {
++			b[0] ^= 0xff
++			if _, err := f.WriteAt(b[:], 0); err == nil {
++				corrupted++
++			}
++		}
++		return nil
++	})
++	if err != nil {
++		t.Fatalf("walk %s: %v", dir, err)
++	}
++	return corrupted
++}
++
++func TestTrialFetchHandlesArbitraryShortReads(t *testing.T) {
++	data := trialPayload(768*1024+123, 9)
++	spec := trialBuildSpec(t, "short-reads.tar", data, 64*1024)
++	dir := t.TempDir()
++	src := &trialShortSource{data: data, limit: 97}
++	receipt, err := burl.Fetch(context.Background(), spec, src, dir, 4)
++	if err != nil {
++		t.Fatalf("Fetch: %v", err)
++	}
++	if receipt.Name != spec.Name || receipt.Size != spec.Size || receipt.SHA256 != spec.SHA256 ||
++		receipt.Workers != 4 || receipt.Chunks != len(spec.Chunks) || receipt.ResumedChunks != 0 {
++		t.Fatalf("unexpected receipt: %+v", receipt)
++	}
++	trialAssertPublishedData(t, dir, spec, data)
++}
++
++func TestTrialFetchRejectsTruncatedSource(t *testing.T) {
++	data := trialPayload(256*1024, 2)
++	spec := trialBuildSpec(t, "truncated.tar", data, 64*1024)
++	dir := t.TempDir()
++	truncated := data[:210*1024]
++	_, err := burl.Fetch(context.Background(), spec, &trialMemSource{data: truncated}, dir, 3)
++	if err == nil {
++		t.Fatalf("expected an error for a source that ends early")
++	}
++	if !errors.Is(err, burl.ErrShortRead) {
++		t.Fatalf("expected ErrShortRead, got %v", err)
++	}
++	trialAssertNoPublished(t, dir, spec.Name)
++}
++
++func TestTrialFetchRespectsWorkerBound(t *testing.T) {
++	data := trialPayload(3*1024*1024, 12)
++	spec := trialBuildSpec(t, "bounded.tar", data, 128*1024)
++	dir := t.TempDir()
++	src := &trialTrackingSource{data: data, delay: 3 * time.Millisecond}
++	const workers = 3
++	if _, err := burl.Fetch(context.Background(), spec, src, dir, workers); err != nil {
++		t.Fatalf("Fetch: %v", err)
++	}
++	opens, active, maxActive, closed := src.snapshot()
++	if maxActive > workers {
++		t.Fatalf("observed %d concurrent streams, want at most %d", maxActive, workers)
++	}
++	if active != 0 {
++		t.Fatalf("%d streams still open after Fetch returned", active)
++	}
++	if opens != len(spec.Chunks) {
++		t.Fatalf("opened %d streams, want %d", opens, len(spec.Chunks))
++	}
++	if closed != opens {
++		t.Fatalf("closed %d of %d opened streams", closed, opens)
++	}
++	trialAssertPublishedData(t, dir, spec, data)
++}
++
++func TestTrialFetchCancelLeavesNoArtifactsAndCanBeRetried(t *testing.T) {
++	data := trialPayload(1024*1024, 21)
++	spec := trialBuildSpec(t, "cancel.tar", data, 64*1024)
++	dir := t.TempDir()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	src := &trialCancelSource{data: data, cancel: cancel, at: 6}
++	_, err := burl.Fetch(ctx, spec, src, dir, 4)
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("want context.Canceled, got %v", err)
++	}
++	trialAssertNoPublished(t, dir, spec.Name)
++
++	receipt, err := burl.Fetch(context.Background(), spec, &trialMemSource{data: data}, dir, 4)
++	if err != nil {
++		t.Fatalf("retry Fetch: %v", err)
++	}
++	if receipt.Name != spec.Name || receipt.Chunks != len(spec.Chunks) {
++		t.Fatalf("unexpected receipt: %+v", receipt)
++	}
++	trialAssertPublishedData(t, dir, spec, data)
++}
++
++func TestTrialFetchRefetchesCorruptedResumeState(t *testing.T) {
++	data := trialPayload(1024*1024, 22)
++	spec := trialBuildSpec(t, "resume.tar", data, 64*1024)
++	dir := t.TempDir()
++	ctx, cancel := context.WithCancel(context.Background())
++	src := &trialCancelSource{data: data, cancel: cancel, at: 7}
++	_, err := burl.Fetch(ctx, spec, src, dir, 3)
++	cancel()
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("want context.Canceled, got %v", err)
++	}
++	trialAssertNoPublished(t, dir, spec.Name)
++
++	corrupted := trialCorruptStateFiles(t, dir, 4096)
++	t.Logf("corrupted %d persisted state file(s) before resuming", corrupted)
++
++	receipt, err := burl.Fetch(context.Background(), spec, &trialMemSource{data: data}, dir, 3)
++	if err != nil {
++		t.Fatalf("resume Fetch: %v", err)
++	}
++	if receipt.SHA256 != spec.SHA256 || receipt.Chunks != len(spec.Chunks) {
++		t.Fatalf("unexpected receipt: %+v", receipt)
++	}
++	trialAssertPublishedData(t, dir, spec, data)
++}
++
++func TestTrialFetchRetriesTransientChunkFailures(t *testing.T) {
++	data := trialPayload(128*1024, 31)
++	spec := trialBuildSpec(t, "flaky.tar", data, 64*1024)
++	cases := []struct {
++		name         string
++		corruptOpens int
++		failOpens    int
++	}{
++		{name: "open-errors", failOpens: 2},
++		{name: "bad-chunk-responses", corruptOpens: 1},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := t.TempDir()
++			src := &trialFlakySource{data: data, corruptOpens: tc.corruptOpens, failOpens: tc.failOpens}
++			if _, err := burl.Fetch(context.Background(), spec, src, dir, 1); err != nil {
++				t.Fatalf("Fetch with transient failures: %v", err)
++			}
++			trialAssertPublishedData(t, dir, spec, data)
++		})
++	}
++}
++
++func TestTrialFetchPreservesPreviousPublishOnFailure(t *testing.T) {
++	dir := t.TempDir()
++	dataA := trialPayload(600*1024, 3)
++	specA := trialBuildSpec(t, "keep.tar", dataA, 64*1024)
++	if _, err := burl.Fetch(context.Background(), specA, &trialMemSource{data: dataA}, dir, 3); err != nil {
++		t.Fatalf("initial Fetch: %v", err)
++	}
++	dataBefore := trialReadArtifact(t, dir, "keep.tar.burl")
++	receiptBefore := trialReadArtifact(t, dir, "keep.tar.receipt.json")
++
++	// A different manifest for the same name whose source fails permanently.
++	dataB := trialPayload(900*1024, 99)
++	specB := trialBuildSpec(t, "keep.tar", dataB, 64*1024)
++	if _, err := burl.Fetch(context.Background(), specB, trialFailSource{}, dir, 3); err == nil {
++		t.Fatalf("expected failure for a permanently failing source")
++	}
++	if got := trialReadArtifact(t, dir, "keep.tar.burl"); !bytes.Equal(got, dataBefore) {
++		t.Fatalf("failed fetch modified the published bundle")
++	}
++	if got := trialReadArtifact(t, dir, "keep.tar.receipt.json"); !bytes.Equal(got, receiptBefore) {
++		t.Fatalf("failed fetch modified the published receipt")
++	}
++
++	// A different manifest for the same name that is cancelled mid-flight.
++	dataC := trialPayload(800*1024, 55)
++	specC := trialBuildSpec(t, "keep.tar", dataC, 64*1024)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	srcC := &trialCancelSource{data: dataC, cancel: cancel, at: 4}
++	_, err := burl.Fetch(ctx, specC, srcC, dir, 2)
++	if !errors.Is(err, context.Canceled) {
++		t.Fatalf("want context.Canceled, got %v", err)
++	}
++	if got := trialReadArtifact(t, dir, "keep.tar.burl"); !bytes.Equal(got, dataBefore) {
++		t.Fatalf("cancelled fetch modified the published bundle")
++	}
++	if got := trialReadArtifact(t, dir, "keep.tar.receipt.json"); !bytes.Equal(got, receiptBefore) {
++		t.Fatalf("cancelled fetch modified the published receipt")
++	}
++}
++
++func TestTrialFetchRejectsInvalidInputsWithoutTouchingDir(t *testing.T) {
++	data := trialPayload(512, 1)
++	validSpec := trialBuildSpec(t, "ok.tar", data, 256)
++	copySpec := func(f func(*burl.BundleSpec)) burl.BundleSpec {
++		s := validSpec
++		s.Chunks = append([]burl.ChunkSpec(nil), validSpec.Chunks...)
++		f(&s)
++		return s
++	}
++	cases := []struct {
++		name    string
++		spec    burl.BundleSpec
++		src     burl.Source
++		workers int
++	}{
++		{name: "unsafe-name", spec: copySpec(func(s *burl.BundleSpec) { s.Name = "../evil" }), src: &trialMemSource{data: data}, workers: 2},
++		{name: "empty-name", spec: copySpec(func(s *burl.BundleSpec) { s.Name = "" }), src: &trialMemSource{data: data}, workers: 2},
++		{name: "zero-size", spec: copySpec(func(s *burl.BundleSpec) { s.Size = 0 }), src: &trialMemSource{data: data}, workers: 2},
++		{name: "missing-chunk", spec: copySpec(func(s *burl.BundleSpec) { s.Chunks = s.Chunks[:len(s.Chunks)-1] }), src: &trialMemSource{data: data}, workers: 2},
++		{name: "uppercase-digest", spec: copySpec(func(s *burl.BundleSpec) { s.SHA256 = strings.ToUpper(s.SHA256) }), src: &trialMemSource{data: data}, workers: 2},
++		{name: "nil-source", spec: validSpec, src: nil, workers: 2},
++		{name: "zero-workers", spec: validSpec, src: &trialMemSource{data: data}, workers: 0},
++		{name: "negative-workers", spec: validSpec, src: &trialMemSource{data: data}, workers: -2},
++	}
++	base := t.TempDir()
++	for i, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			dir := filepath.Join(base, fmt.Sprintf("case-%d", i))
++			if _, err := burl.Fetch(context.Background(), tc.spec, tc.src, dir, tc.workers); err == nil {
++				t.Fatalf("expected an error")
++			}
++			if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
++				t.Fatalf("Fetch touched the destination directory (stat err: %v)", err)
++			}
++		})
++	}
++	if _, err := burl.Fetch(context.Background(), validSpec, &trialMemSource{data: data}, "", 2); err == nil {
++		t.Fatalf("expected an error for an empty directory")
++	}
++}
++
++func TestTrialFetchCleansUpHiddenStateAfterSuccess(t *testing.T) {
++	dir := t.TempDir()
++	data := trialPayload(256*1024, 5)
++	spec := trialBuildSpec(t, "clean.tar", data, 64*1024)
++	if _, err := burl.Fetch(context.Background(), spec, &trialMemSource{data: data}, dir, 4); err != nil {
++		t.Fatalf("Fetch: %v", err)
++	}
++	entries, err := os.ReadDir(dir)
++	if err != nil {
++		t.Fatalf("ReadDir: %v", err)
++	}
++	want := map[string]bool{
++		"clean.tar.burl":         true,
++		"clean.tar.receipt.json": true,
++	}
++	if len(entries) != len(want) {
++		var names []string
++		for _, e := range entries {
++			names = append(names, e.Name())
++		}
++		t.Fatalf("directory after success contains %v, want only the two published artifacts", names)
++	}
++	for _, e := range entries {
++		if !want[e.Name()] {
++			t.Fatalf("unexpected leftover %q after a successful publish", e.Name())
++		}
++	}
++}
++
++func TestTrialFetchIdempotentRefetchDoesNotIncreaseRequests(t *testing.T) {
++	dir := t.TempDir()
++	data := trialPayload(512*1024, 6)
++	spec := trialBuildSpec(t, "idem.tar", data, 64*1024)
++	src := &trialTrackingSource{data: data}
++	if _, err := burl.Fetch(context.Background(), spec, src, dir, 3); err != nil {
++		t.Fatalf("first Fetch: %v", err)
++	}
++	opens1, active1, _, _ := src.snapshot()
++	if active1 != 0 {
++		t.Fatalf("%d streams still open after the first Fetch", active1)
++	}
++	receipt, err := burl.Fetch(context.Background(), spec, src, dir, 3)
++	if err != nil {
++		t.Fatalf("second Fetch: %v", err)
++	}
++	opens2, active2, _, _ := src.snapshot()
++	opens2 -= opens1
++	if active2 != 0 {
++		t.Fatalf("%d streams still open after the second Fetch", active2)
++	}
++	if opens2 > opens1 {
++		t.Fatalf("refetch issued %d source requests after an initial %d", opens2, opens1)
++	}
++	if receipt.Name != spec.Name || receipt.SHA256 != spec.SHA256 || receipt.Chunks != len(spec.Chunks) {
++		t.Fatalf("unexpected receipt: %+v", receipt)
++	}
++	trialAssertPublishedData(t, dir, spec, data)
++}
++
++func TestTrialFetchVerifiesWholeBundleDigestBeforePublish(t *testing.T) {
++	data := trialPayload(256*1024, 4)
++	spec := trialBuildSpec(t, "whole.tar", data, 64*1024)
++	other := sha256.Sum256([]byte("not the bundle"))
++	spec.SHA256 = hex.EncodeToString(other[:])
++	dir := t.TempDir()
++	_, err := burl.Fetch(context.Background(), spec, &trialMemSource{data: data}, dir, 3)
++	if err == nil {
++		t.Fatalf("expected a bundle checksum error")
++	}
++	if !errors.Is(err, burl.ErrChecksum) {
++		t.Fatalf("expected ErrChecksum, got %v", err)
++	}
++	trialAssertNoPublished(t, dir, spec.Name)
++}
+diff --git a/publish.go b/publish.go
+new file mode 100644
+index 0000000..a481df3
+--- /dev/null
++++ b/publish.go
+@@ -0,0 +1,100 @@
++package burl
++
++import (
++	"encoding/json"
++	"errors"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"runtime"
++)
++
++func marshalReceipt(receipt *Receipt) ([]byte, error) {
++	b, err := json.MarshalIndent(receipt, "", "  ")
++	if err != nil {
++		return nil, err
++	}
++	return append(b, '\n'), nil
++}
++
++// writeFileAtomicTemp writes data to a hidden temporary file in dir, syncs and
++// closes it, and returns its path. The caller must rename or remove it.
++func writeFileAtomicTemp(dir, pattern string, data []byte) (string, error) {
++	tmp, err := os.CreateTemp(dir, pattern)
++	if err != nil {
++		return "", err
++	}
++	name := tmp.Name()
++	if _, err := tmp.Write(data); err != nil {
++		tmp.Close()
++		os.Remove(name)
++		return "", err
++	}
++	if err := tmp.Sync(); err != nil {
++		tmp.Close()
++		os.Remove(name)
++		return "", err
++	}
++	if err := tmp.Close(); err != nil {
++		os.Remove(name)
++		return "", err
++	}
++	return name, nil
++}
++
++// writeFileNoSync writes a small bookkeeping file atomically. Resume state is
++// always re-verified, so its manifest does not need an fsync.
++func writeFileNoSync(dir, name string, data []byte) error {
++	tmp, err := os.CreateTemp(dir, ".burl-tmp-*")
++	if err != nil {
++		return err
++	}
++	tmpName := tmp.Name()
++	if _, err := tmp.Write(data); err != nil {
++		tmp.Close()
++		os.Remove(tmpName)
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		os.Remove(tmpName)
++		return err
++	}
++	if err := replaceFile(tmpName, filepath.Join(dir, name)); err != nil {
++		os.Remove(tmpName)
++		return err
++	}
++	return nil
++}
++
++func writeFileAtomic(dir, name string, data []byte) error {
++	tmp, err := writeFileAtomicTemp(dir, ".burl-tmp-*", data)
++	if err != nil {
++		return err
++	}
++	if err := replaceFile(tmp, filepath.Join(dir, name)); err != nil {
++		os.Remove(tmp)
++		return err
++	}
++	return nil
++}
++
++func publishReceipt(dir, name string, receipt *Receipt) error {
++	b, err := marshalReceipt(receipt)
++	if err != nil {
++		return err
++	}
++	return writeFileAtomic(dir, name+receiptSuffix, b)
++}
++
++// replaceFile renames tmp over dest. On platforms where rename cannot replace
++// an existing file, the destination is removed first.
++func replaceFile(tmp, dest string) error {
++	err := os.Rename(tmp, dest)
++	if err == nil || runtime.GOOS != "windows" {
++		return err
++	}
++	if rmErr := os.Remove(dest); rmErr != nil && !errors.Is(rmErr, fs.ErrNotExist) {
++		return err
++	}
++	return os.Rename(tmp, dest)
++}
+diff --git a/state.go b/state.go
+new file mode 100644
+index 0000000..e71ba5d
+--- /dev/null
++++ b/state.go
+@@ -0,0 +1,173 @@
++package burl
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++	"io/fs"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++const (
++	stateRootName     = ".burl-state"
++	stateManifestName = "manifest.json"
++	stateDataName     = "data"
++	stateVersion      = 1
++)
++
++// bundleState is the on-disk resume state for one bundle name. The verified
++// chunk bytes live in one hidden data file at their final offsets; chunks are
++// always re-hashed against the manifest before being reused, never trusted
++// merely because a file or marker exists.
++type bundleState struct {
++	dir      string
++	dataPath string
++	have     []bool
++	resumed  int
++}
++
++type stateManifest struct {
++	Version     int    `json:"version"`
++	Name        string `json:"name"`
++	Fingerprint string `json:"fingerprint"`
++}
++
++// specFingerprint canonicalises everything in the manifest that affects the
++// chunk bytes, so state from another manifest for the same name is detected
++// and discarded.
++func specFingerprint(spec BundleSpec) string {
++	var b strings.Builder
++	fmt.Fprintf(&b, "burl-state-v%d\n", stateVersion)
++	fmt.Fprintf(&b, "%s\n%d\n%d\n%s\n", spec.Name, spec.Size, spec.ChunkSize, spec.SHA256)
++	for _, c := range spec.Chunks {
++		fmt.Fprintf(&b, "%d %d %d %s\n", c.Index, c.Offset, c.Length, c.SHA256)
++	}
++	sum := sha256.Sum256([]byte(b.String()))
++	return hex.EncodeToString(sum[:])
++}
++
++func stateKey(name string) string {
++	sum := sha256.Sum256([]byte("burl-state:" + name))
++	return hex.EncodeToString(sum[:16])
++}
++
++// ensureDir creates dir and its parents. Concurrent successful fetches remove
++// the now-empty state root, which can race with this creation; a bounded retry
++// keeps that harmless.
++func ensureDir(dir string) error {
++	var err error
++	for attempt := 0; attempt < 5; attempt++ {
++		if err = os.MkdirAll(dir, 0o755); err == nil {
++			return nil
++		}
++		if !errors.Is(err, fs.ErrNotExist) {
++			return err
++		}
++	}
++	return err
++}
++
++func ensureDataFile(path string, size int64) error {
++	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
++	if err != nil {
++		return err
++	}
++	if err := f.Truncate(size); err != nil {
++		f.Close()
++		return err
++	}
++	return f.Close()
++}
++
++// openBundleState loads (or creates) the resume state for spec and verifies
++// every persisted chunk against the manifest. Missing, short or corrupted
++// chunks are forgotten and will be fetched again.
++func openBundleState(ctx context.Context, dir string, spec BundleSpec) (*bundleState, error) {
++	stateDir := filepath.Join(filepath.Join(dir, stateRootName), stateKey(spec.Name))
++	if err := ensureDir(stateDir); err != nil {
++		return nil, err
++	}
++	dataPath := filepath.Join(stateDir, stateDataName)
++	fingerprint := specFingerprint(spec)
++	state := &bundleState{dir: stateDir, dataPath: dataPath, have: make([]bool, len(spec.Chunks))}
++
++	matches := false
++	if data, err := os.ReadFile(filepath.Join(stateDir, stateManifestName)); err == nil {
++		var m stateManifest
++		if json.Unmarshal(data, &m) == nil && m.Version == stateVersion && m.Name == spec.Name && m.Fingerprint == fingerprint {
++			matches = true
++		}
++	}
++	if !matches {
++		// State left behind by another manifest for this name (or by an
++		// earlier, incompatible layout) is never trusted.
++		if err := os.RemoveAll(stateDir); err != nil {
++			return nil, err
++		}
++		if err := ensureDir(stateDir); err != nil {
++			return nil, err
++		}
++		manifest, err := json.Marshal(stateManifest{Version: stateVersion, Name: spec.Name, Fingerprint: fingerprint})
++		if err != nil {
++			return nil, err
++		}
++		if err := writeFileNoSync(stateDir, stateManifestName, append(manifest, '\n')); err != nil {
++			return nil, err
++		}
++		if err := ensureDataFile(dataPath, spec.Size); err != nil {
++			return nil, err
++		}
++		return state, nil
++	}
++
++	// The manifest matches this call. Normalise the data file size and hash
++	// every chunk range; only ranges whose bytes still match are reused.
++	f, err := os.OpenFile(dataPath, os.O_RDWR|os.O_CREATE, 0o600)
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	info, err := f.Stat()
++	if err != nil {
++		return nil, err
++	}
++	if info.Size() != spec.Size {
++		if err := f.Truncate(spec.Size); err != nil {
++			return nil, err
++		}
++	}
++	for i, ch := range spec.Chunks {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		h := sha256.New()
++		n, err := io.CopyN(h, f, ch.Length)
++		if err != nil || n != ch.Length {
++			// The remaining ranges are missing (or short); leave them
++			// unverified and let the caller fetch them again.
++			break
++		}
++		if hex.EncodeToString(h.Sum(nil)) == ch.SHA256 {
++			state.have[i] = true
++			state.resumed++
++		}
++	}
++	return state, nil
++}
++
++// cleanupBundleState removes the resume state of a successfully published
++// bundle. The data file has already been renamed out. The shared root is
++// removed only when it is empty.
++func cleanupBundleState(dir, name string) {
++	root := filepath.Join(dir, stateRootName)
++	if err := os.RemoveAll(filepath.Join(root, stateKey(name))); err != nil {
++		return
++	}
++	_ = os.Remove(root)
++}

@@ -1,0 +1,18 @@
+{
+  "model": "DeepSeek deepseek-v4.1-flash",
+  "harness": "DeepSeek Harness agent runtime (subagent)",
+  "trial_type": "clean-room, blind to hidden tests, rubric, reference patch and evidence",
+  "time_limit_minutes": 120,
+  "started_at_local": "2026-12-28T19:52:00+08:00",
+  "interrupted_at_local": "2026-12-28T20:27:00+08:00",
+  "resumed_at_local": "2026-12-28T21:03:00+08:00",
+  "finished_at_local": "2026-12-28T21:18:00+08:00",
+  "wall_clock_minutes_approx": 86,
+  "interruption": "The first solver process was terminated by a harness crash; a continuation session of the same model resumed from the preserved clean-room workspace.",
+  "inputs": ["instruction.md", "workspace/go.mod", "workspace/spec.go", "workspace/fetch.go", "workspace/fetch_test.go"],
+  "input_digest_file": "input-digest.txt",
+  "output_files": ["final.patch", "answer.md", "raw-output.md"],
+  "deliverable": "final.patch (chunks.go, fetch.go, public_api_test.go, publish.go, state.go)",
+  "self_reported_result": "gofmt clean, go vet clean, go test -race ./... ok (2.008s); self-reported 4-round throughput ratio 3.40x and RSS 121.4 MiB, not a substitute for the evaluator rerun",
+  "notes": "The trial's final patch is evidence only and is not merged into the task package implementation."
+}

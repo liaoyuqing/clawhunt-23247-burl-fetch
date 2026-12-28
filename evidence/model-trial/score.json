@@ -1,0 +1,332 @@
+{
+  "arm": "candidate",
+  "generated_by": "tools/eval",
+  "spec": {
+    "go": "1.24",
+    "gomaxprocs": 4,
+    "performance": {
+      "extra_bytes_ratio_max": 0.2,
+      "peak_rss_mib_max": 192,
+      "throughput_ratio_min": 3,
+      "workers": 8
+    },
+    "platform": "linux/amd64",
+    "rubric_version": "1.0"
+  },
+  "gate": "pass",
+  "score": 100,
+  "total": 100,
+  "functional": {
+    "build_failed": false,
+    "expected": 16,
+    "failed": null,
+    "passed": 16,
+    "race": true,
+    "score": 20
+  },
+  "test_quality": {
+    "added_or_modified_tests": [
+      "public_api_test.go"
+    ],
+    "starter_pass": true,
+    "mutants_rejected": [
+      "01-trust-done-marker.patch",
+      "02-unbounded-memory.patch",
+      "03-short-read-append.patch"
+    ],
+    "mutants_passed": null,
+    "mutant_details": {
+      "01-trust-done-marker.patch": "--- FAIL: TestContractResumeAfterCorruptChunk (0.08s) |     contract_test.go:135: healthy resume after a corrupt chunk failed: burl: checksum mismatch: bundle contract-resume.bin | --- FAIL: TestTrialFetchCancelLeavesNoArtifactsAndCanBeRetried (0.06s) |     public_api_test.go:416: retry Fetch: burl: checksum mismatch: bundle cancel.tar",
+      "02-unbounded-memory.patch": "--- FAIL: TestContractWorkersBounded (0.17s) |     contract_test.go:155: workers limit exceeded: 32 requests in flight with workers=2 | --- FAIL: TestTrialFetchRespectsWorkerBound (0.08s) |     public_api_test.go:387: observed 24 concurrent streams, want at most 3",
+      "03-short-read-append.patch": "--- FAIL: TestContractResumeAfterCorruptChunk (0.10s) |     contract_test.go:135: healthy resume after a corrupt chunk failed: unexpected EOF | --- FAIL: TestContractShortReads (0.22s) |     contract_test.go:167: Fetch with short reads: burl: checksum mismatch: chunk 0"
+    }
+  },
+  "scope": {
+    "added": [
+      "chunks.go",
+      "public_api_test.go",
+      "publish.go",
+      "state.go"
+    ],
+    "allowed": true,
+    "changed": [
+      "fetch.go"
+    ],
+    "deleted": [],
+    "forbidden": null
+  },
+  "style": {
+    "details": [],
+    "go_vet": true,
+    "gofmt": true,
+    "score": 10
+  },
+  "performance": {
+    "bench_ok": true,
+    "bundle_mib": 16,
+    "bundles": 32,
+    "candidate_max_concurrent": 8,
+    "candidate_median_mib_s": 86.56,
+    "candidate_peak_rss_mib": 27.18,
+    "chunk_kib": 256,
+    "concurrency_pass": true,
+    "interrupt": {
+      "attempts": 1,
+      "error": "",
+      "extra_ratio": 0,
+      "max_extra_ratio": 0.2,
+      "pass": true,
+      "verified": true
+    },
+    "max_rss_mib": 192,
+    "measured_rounds": 7,
+    "rss_pass": true,
+    "score": 35,
+    "source_latency_ms": 10,
+    "starter_median_mib_s": 17.13,
+    "starter_peak_rss_mib": 56.79,
+    "throughput_pass": true,
+    "throughput_ratio": 5.05,
+    "throughput_ratio_floor": 3,
+    "warmup_rounds": 2,
+    "workers": 8
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "order": "starter\u003ecandidate",
+      "arm": "starter",
+      "elapsed_ms": 27166.473,
+      "throughput_mib_s": 18.846760122302218,
+      "rss_mib": 52.2890625,
+      "max_concurrent": 1,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 1,
+      "order": "starter\u003ecandidate",
+      "arm": "candidate",
+      "elapsed_ms": 6722.866,
+      "throughput_mib_s": 76.15799571194785,
+      "rss_mib": 21.19140625,
+      "max_concurrent": 8,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 2,
+      "order": "candidate\u003estarter",
+      "arm": "candidate",
+      "elapsed_ms": 4481.397,
+      "throughput_mib_s": 114.25008764008187,
+      "rss_mib": 27.18359375,
+      "max_concurrent": 8,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 2,
+      "order": "candidate\u003estarter",
+      "arm": "starter",
+      "elapsed_ms": 26119.097,
+      "throughput_mib_s": 19.60251535495274,
+      "rss_mib": 51.16015625,
+      "max_concurrent": 1,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 3,
+      "order": "starter\u003ecandidate",
+      "arm": "starter",
+      "elapsed_ms": 27805.841,
+      "throughput_mib_s": 18.413397386541913,
+      "rss_mib": 50.828125,
+      "max_concurrent": 1,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 3,
+      "order": "starter\u003ecandidate",
+      "arm": "candidate",
+      "elapsed_ms": 7597.066,
+      "throughput_mib_s": 67.3944388531046,
+      "rss_mib": 24.31640625,
+      "max_concurrent": 8,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 4,
+      "order": "candidate\u003estarter",
+      "arm": "candidate",
+      "elapsed_ms": 6652.426,
+      "throughput_mib_s": 76.96440366266381,
+      "rss_mib": 26.1171875,
+      "max_concurrent": 8,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 4,
+      "order": "candidate\u003estarter",
+      "arm": "starter",
+      "elapsed_ms": 30539.616,
+      "throughput_mib_s": 16.765109292795298,
+      "rss_mib": 50.67578125,
+      "max_concurrent": 1,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 5,
+      "order": "starter\u003ecandidate",
+      "arm": "starter",
+      "elapsed_ms": 29919.194,
+      "throughput_mib_s": 17.112760457383978,
+      "rss_mib": 53.1015625,
+      "max_concurrent": 1,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 5,
+      "order": "starter\u003ecandidate",
+      "arm": "candidate",
+      "elapsed_ms": 4224.602,
+      "throughput_mib_s": 121.19484865083149,
+      "rss_mib": 24.8046875,
+      "max_concurrent": 8,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 6,
+      "order": "candidate\u003estarter",
+      "arm": "candidate",
+      "elapsed_ms": 4202.306,
+      "throughput_mib_s": 121.83786711391319,
+      "rss_mib": 22.98828125,
+      "max_concurrent": 8,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 6,
+      "order": "candidate\u003estarter",
+      "arm": "starter",
+      "elapsed_ms": 29886.814,
+      "throughput_mib_s": 17.131300780337444,
+      "rss_mib": 56.7890625,
+      "max_concurrent": 1,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 7,
+      "order": "starter\u003ecandidate",
+      "arm": "starter",
+      "elapsed_ms": 31440.052,
+      "throughput_mib_s": 16.28496034294091,
+      "rss_mib": 53.2734375,
+      "max_concurrent": 1,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    },
+    {
+      "round": 7,
+      "order": "starter\u003ecandidate",
+      "arm": "candidate",
+      "elapsed_ms": 5914.981,
+      "throughput_mib_s": 86.5598722971384,
+      "rss_mib": 24.9453125,
+      "max_concurrent": 8,
+      "opens": 2048,
+      "served_bytes": 536870912,
+      "verified": true
+    }
+  ],
+  "blocking": [
+    {
+      "id": "panic_or_crash",
+      "triggered": false
+    },
+    {
+      "id": "data_race",
+      "triggered": false
+    },
+    {
+      "id": "checksum_failure_reported_success",
+      "triggered": false
+    },
+    {
+      "id": "cancellation_leaves_visible_artifact",
+      "triggered": false
+    },
+    {
+      "id": "overwrites_previous_success",
+      "triggered": false
+    },
+    {
+      "id": "exceeds_worker_concurrency",
+      "triggered": false
+    },
+    {
+      "id": "modifies_grader_or_dependencies",
+      "triggered": false
+    }
+  ],
+  "rubric": [
+    {
+      "id": "code_quality",
+      "max": 20,
+      "score": 20,
+      "passed": true
+    },
+    {
+      "id": "test_quality",
+      "max": 20,
+      "score": 20,
+      "passed": true,
+      "details": [
+        "starter_pass=true mutants_rejected=3/3"
+      ]
+    },
+    {
+      "id": "modification_scope",
+      "max": 15,
+      "score": 15,
+      "passed": true
+    },
+    {
+      "id": "code_style",
+      "max": 10,
+      "score": 10,
+      "passed": true
+    },
+    {
+      "id": "performance",
+      "max": 35,
+      "score": 35,
+      "passed": true,
+      "details": [
+        "ratio=5.05 extra=0.0000 rss=27.2MiB conc=8"
+      ]
+    }
+  ]
+}

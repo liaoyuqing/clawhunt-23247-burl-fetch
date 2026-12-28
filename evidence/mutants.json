@@ -1,0 +1,62 @@
+{
+  "generated_by": "tools/eval -mode mutants",
+  "base": "reference.patch plus mutant patch",
+  "mutants": [
+    {
+      "patch": "01-trust-done-marker.patch",
+      "base": "reference",
+      "hidden_failing_tests": [
+        "TestHiddenResumeAfterCancelledFetch",
+        "TestHiddenResumeAfterInterruption",
+        "TestHiddenResumeRejectsUnverifiedProgress",
+        "TestHiddenUpgradeAfterFailedVersion"
+      ],
+      "hidden_passed_count": [
+        "12"
+      ],
+      "hidden_rejected": true,
+      "public_failing_tests": [
+        "TestContractResumeAfterCorruptChunk"
+      ],
+      "public_rejected": true,
+      "blocking_triggered": null
+    },
+    {
+      "patch": "02-unbounded-memory.patch",
+      "base": "reference",
+      "hidden_failing_tests": [
+        "TestHiddenConcurrencyLimit"
+      ],
+      "hidden_passed_count": [
+        "15"
+      ],
+      "hidden_rejected": true,
+      "public_failing_tests": [
+        "TestContractWorkersBounded"
+      ],
+      "public_rejected": true,
+      "blocking_triggered": [
+        "exceeds_worker_concurrency"
+      ]
+    },
+    {
+      "patch": "03-short-read-append.patch",
+      "base": "reference",
+      "hidden_failing_tests": [
+        "TestHiddenFaultMatrix",
+        "TestHiddenShortReads"
+      ],
+      "hidden_passed_count": [
+        "14"
+      ],
+      "hidden_rejected": true,
+      "public_failing_tests": [
+        "TestContractShortReads",
+        "TestPublicFetchCleanBundle"
+      ],
+      "public_rejected": true,
+      "blocking_triggered": null
+    }
+  ],
+  "all_rejected": true
+}

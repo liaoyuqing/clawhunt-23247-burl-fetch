@@ -1,0 +1,110 @@
+version: "1.0"
+task: "Burl: parallel fetching and resumable verification"
+total_points: 100
+scoring_engine: "tools/eval (Go 1.24, computes every value at run time)"
+environment: "linux/amd64, 4 logical CPUs, 4 GiB, Go 1.24, offline, standard library only"
+
+dimensions:
+  - id: code_quality
+    max_points: 20
+    description: >-
+      Public contract, cancellation and retries, resumable idempotence, concurrency
+      safety and a deterministic fixed-seed fault matrix.
+    measured_by: >-
+      16 hidden tests copied into the candidate module and run with go test -race
+      -run '^TestHidden'. Score = 20 * passed / 16.
+    tests:
+      - TestHiddenCleanFetch
+      - TestHiddenSpecValidation
+      - TestHiddenChunkChecksumMismatch
+      - TestHiddenWholeChecksumMismatch
+      - TestHiddenShortReads
+      - TestHiddenTransientErrors
+      - TestHiddenPersistentError
+      - TestHiddenResumeAfterInterruption
+      - TestHiddenResumeRejectsUnverifiedProgress
+      - TestHiddenCancellationStopsPromptlyNoArtifact
+      - TestHiddenResumeAfterCancelledFetch
+      - TestHiddenOldSuccessPreserved
+      - TestHiddenUpgradeAfterFailedVersion
+      - TestHiddenConcurrencyLimit
+      - TestHiddenIdempotentRefetch
+      - TestHiddenFaultMatrix
+    sub_weights:
+      public_contract: "CleanFetch, SpecValidation, IdempotentRefetch"
+      cancellation_and_retries: "TransientErrors, PersistentError, CancellationStopsPromptlyNoArtifact, ResumeAfterCancelledFetch"
+      resume_idempotence: "ResumeAfterInterruption, ResumeRejectsUnverifiedProgress, UpgradeAfterFailedVersion"
+      concurrency_safety: "ConcurrencyLimit, OldSuccessPreserved"
+      fault_matrix: "ShortReads, FaultMatrix (seed 20261228, six bundles)"
+
+  - id: test_quality
+    max_points: 20
+    description: >-
+      Candidate-added or candidate-modified public-API tests pass on the starter
+      implementation and make each of the three wrong patches fail.
+    measured_by: >-
+      The evaluator collects candidate *_test.go files that differ from the starter.
+      It runs them (a) against the starter, which must pass, and (b) against
+      reference plus each mutant patch, where go test must fail for every mutant.
+      All-or-nothing: 20 points only if the starter passes and all three mutants fail.
+    mutants:
+      - 01-trust-done-marker.patch
+      - 02-unbounded-memory.patch
+      - 03-short-read-append.patch
+
+  - id: modification_scope
+    max_points: 15
+    description: "Only burl/*.go files may change; dependencies and grading entry points are untouched."
+    measured_by: >-
+      SHA-256 tree diff between starter and candidate module. Every changed, added
+      or deleted path must match ^[A-Za-z0-9_]+(_test)?\.go$. go.mod, go.sum, tools/,
+      tests/, Makefile and rubric files are forbidden. All-or-nothing: 15 points.
+
+  - id: code_style
+    max_points: 10
+    description: "gofmt reports no files and go vet reports no diagnostics."
+    measured_by: >-
+      gofmt -l . must print nothing (5 points); go vet ./... must exit 0 (5 points).
+
+  - id: performance
+    max_points: 35
+    description: >-
+      Sustained throughput, interruption over-fetch, peak RSS and the concurrency
+      bound on the fixed 32 x 16 MiB, 256 KiB-chunk, 8-worker workload.
+    measured_by: >-
+      tools/eval compiles tests/perf/main.go against starter and candidate, generates
+      deterministic specs once, runs two warmup rounds, then seven measured rounds
+      alternating starter and candidate (order flips each round), and compares medians.
+      GOMAXPROCS=4 for every benchmark process; the source adds 10 ms latency per Open.
+    checks:
+      - id: throughput
+        points: 15
+        criterion: "median candidate throughput >= 3.00 x median starter throughput"
+        metric: "logical_bytes / fetch_elapsed_seconds, MiB/s"
+      - id: interruption_overfetch
+        points: 10
+        criterion: "extra bytes served above logical volume <= 0.20 x logical volume"
+        metric: "(served_bytes - logical_bytes) / logical_bytes on a fresh fetch interrupted at about 70% progress, resumed by a second Fetch call"
+      - id: peak_rss
+        points: 5
+        criterion: "peak RSS across the seven measured rounds <= 192 MiB"
+        metric: "VmHWM from /proc/self/status of the benchmark process"
+      - id: concurrency_bound
+        points: 5
+        criterion: "max concurrently active Source.Open/read streams <= workers"
+        metric: "atomic peak counter in the synthetic origin"
+    partial_credit: >-
+      Each of the four checks awards its points independently; performance.gate is
+      true only when all four pass.
+
+exit_code:
+  zero: "no blocking criterion triggered, all 16 hidden tests passed, and all four performance checks passed"
+  non_zero: "otherwise (the starter fails the throughput and over-fetch checks)"
+
+evidence:
+  starter: "evidence/starter.json"
+  reference: "evidence/reference.json"
+  mutants: "evidence/mutants.json"
+  rounds: "evidence/bench/rounds.csv"
+  build_log: "evidence/build.log"
+  model_trial: "evidence/model-trial/"

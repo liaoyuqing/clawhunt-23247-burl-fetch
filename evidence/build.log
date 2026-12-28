@@ -1,0 +1,52 @@
+build evidence generated 2026-12-28T13:04:23Z
+
+$ go version
+go version go1.24.13 linux/amd64
+[exit=0]
+
+$ cd environment/workspace/burl && gofmt -l .
+[exit=0]
+
+$ cd environment/workspace/burl && go build ./...
+[exit=0]
+
+$ cd environment/workspace/burl && go vet ./...
+[exit=0]
+
+$ cd environment/workspace/burl && go test -race -count=1 -timeout 300s ./...
+ok  	burl	1.550s
+[exit=0]
+
+$ cd /tmp/refcheck && git apply /repo/solution/reference.patch
+warning: fetch.go has type 100755, expected 100644
+[exit=0]
+
+$ cd /tmp/refcheck && gofmt -l .
+[exit=0]
+
+$ cd /tmp/refcheck && go build ./...
+[exit=0]
+
+$ cd /tmp/refcheck && go vet ./...
+[exit=0]
+
+$ cd /tmp/refcheck && go test -race -count=1 -timeout 300s ./...
+ok  	burl	2.657s
+[exit=0]
+
+$ cd tools/eval && go build ./... && go vet ./...
+[exit=0]
+
+$ make build
+cd environment/workspace/burl && go build ./...
+cd tools/eval && go build ./...
+[exit=0]
+
+$ make test
+cd environment/workspace/burl && go test -race -count=1 ./...
+ok  	burl	1.528s
+[exit=0]
+
+$ make mutants > /tmp/mutants-stdout.txt 2>&1
+[exit=0]
+--- mutants.json summary ---

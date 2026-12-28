@@ -1,0 +1,10 @@
+e136c42ea3b1009b309596a8ad5c3175699359f465004e6f78b2e1aa77fb2d4d  instruction.md
+5b28d852c277488d1444209060d6101db91c64c2f1d26a6c870b37da5727181c  workspace/go.mod
+b381b1f244ea497f22a2b4f08eaa2adc875c123199ede61e3b90f0105162aa09  workspace/spec.go
+901ceba7d56d7a22f486e919bee58c50119951e1e2920560dd9d7288bbe9d4a4  workspace/fetch.go
+2141d086f4adda8b27f12597a47ab1de350de4328ad59dce133814277aa6ecce  workspace/fetch_test.go
+aggregate_sha256=d008880b291fe0802d6cec642bae826d2e0da7e94e2b4c0f7bd4424b33db2ab4
+
+These are the only inputs visible to the trial solver: instruction.md and the
+starter module files. No hidden tests, rubric, reference patch or evidence were
+placed in the clean-room directory.

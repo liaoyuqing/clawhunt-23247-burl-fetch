@@ -1,0 +1,33 @@
+diff --git a/fetch.go b/fetch.go
+index 9e299e1..e48f030 100644
+--- a/fetch.go
++++ b/fetch.go
+@@ -202,7 +202,7 @@ func Fetch(ctx context.Context, spec BundleSpec, src Source, dir string, workers
+ 	pending := make([]ChunkSpec, 0, len(spec.Chunks))
+ 	resumed := 0
+ 	for _, ch := range spec.Chunks {
+-		if st.hasDone(ch.Index) && chunkDataValid(st.part, ch) {
++		if st.hasDone(ch.Index) {
+ 			resumed++
+ 			continue
+ 		}
+@@ -288,6 +288,9 @@ feed:
+ }
+ 
+ func fetchChunk(ctx context.Context, spec BundleSpec, ch ChunkSpec, src Source, st *fetchState) error {
++	if err := st.markDone(ch.Index); err != nil {
++		return err
++	}
+ 	var lastErr error
+ 	for attempt := 0; attempt < maxAttempts; attempt++ {
+ 		if err := ctx.Err(); err != nil {
+@@ -298,9 +301,6 @@ func fetchChunk(ctx context.Context, spec BundleSpec, ch ChunkSpec, src Source,
+ 			if err := writeAtFull(st.part, ch.Offset, buf); err != nil {
+ 				return err
+ 			}
+-			if err := st.markDone(ch.Index); err != nil {
+-				return err
+-			}
+ 			return nil
+ 		}
+ 		lastErr = err

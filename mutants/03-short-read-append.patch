@@ -1,0 +1,37 @@
+diff --git a/fetch.go b/fetch.go
+index 9e299e1..9074361 100644
+--- a/fetch.go
++++ b/fetch.go
+@@ -319,10 +319,29 @@ func readChunkOnce(ctx context.Context, name string, ch ChunkSpec, src Source) (
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	defer rc.Close()
+ 	buf := make([]byte, ch.Length)
+-	if _, err := io.ReadFull(rc, buf); err != nil {
+-		return nil, fmt.Errorf("%w: chunk %d: %v", ErrShortRead, ch.Index, err)
++	n, rerr := rc.Read(buf)
++	rc.Close()
++	if rerr != nil && rerr != io.EOF {
++		return nil, rerr
++	}
++	filled := n
++	next := ch.Offset + ch.Length
++	for filled < len(buf) {
++		more, err := src.Open(ctx, name, next, int64(len(buf)-filled))
++		if err != nil {
++			return nil, err
++		}
++		k, kerr := more.Read(buf[filled:])
++		more.Close()
++		if kerr != nil && kerr != io.EOF {
++			return nil, kerr
++		}
++		if k == 0 {
++			return nil, fmt.Errorf("%w: chunk %d", ErrShortRead, ch.Index)
++		}
++		filled += k
++		next += int64(k)
+ 	}
+ 	sum := sha256.Sum256(buf)
+ 	if hex.EncodeToString(sum[:]) != ch.SHA256 {

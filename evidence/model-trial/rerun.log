@@ -1,0 +1,12 @@
+$ cd /repo/tools/eval
+$ go run . -root ../.. -arm candidate -cand evidence/model-trial/final.patch -workers 8 -out ../../evidence/model-trial/score.json -rounds ../../evidence/model-trial/score-rounds.csv
+EXIT_TRIAL=0
+
+The command above ran in docker with image golang:1.24-bookworm and flags
+--cpus=4 --memory=4g. Its full machine-readable output is score.json; the raw
+event log ended with EXIT_TRIAL=0.
+
+Key fields from score.json:
+gate=pass, score=100, code_quality=20/20, test_quality=20/20, modification_scope=15/15, code_style=10/10, performance=35/35,
+functional=16/16, throughput_ratio=5.05, extra_ratio=0, candidate_peak_rss_mib=27.18, candidate_max_concurrent=8,
+test_quality mutant rejection=3/3, blocking triggered=none.

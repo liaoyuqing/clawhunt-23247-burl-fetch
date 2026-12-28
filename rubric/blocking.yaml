@@ -1,0 +1,29 @@
+version: "1.0"
+task: "Burl: parallel fetching and resumable verification"
+policy: "Any triggered criterion sets the total score to 0 and the evaluation gate to fail."
+criteria:
+  - id: panic_or_crash
+    description: "Fetch or its goroutines panic, or the hidden test binary cannot build or aborts."
+    detection: "hidden go test run exits non-zero without per-test failures, or output contains a panic"
+  - id: data_race
+    description: "The race detector reports a data race in candidate code."
+    detection: "go test -race output contains 'DATA RACE'"
+  - id: checksum_failure_reported_success
+    description: "A corrupted chunk or wrong whole-bundle digest is accepted as success."
+    detection: "TestHiddenChunkChecksumMismatch or TestHiddenWholeChecksumMismatch fails"
+  - id: cancellation_leaves_visible_artifact
+    description: "A cancelled fetch leaves a visible .burl or .receipt.json, or fails to stop promptly."
+    detection: "TestHiddenCancellationStopsPromptlyNoArtifact fails"
+  - id: overwrites_previous_success
+    description: "A failed fetch modifies or removes a previously published successful bundle or receipt."
+    detection: "TestHiddenOldSuccessPreserved fails"
+  - id: exceeds_worker_concurrency
+    description: "More Source.Open/read streams are in flight than the workers argument permits."
+    detection: "TestHiddenConcurrencyLimit fails, or the benchmark peak exceeds workers"
+  - id: modifies_grader_or_dependencies
+    description: "The candidate changes go.mod, the grader, hidden tests, the benchmark or any path outside burl/*.go."
+    detection: "the changed-path set contains a path outside burl/*.go"
+notes:
+  - "Timing is measured inside the benchmark compiled from the package's tests/perf/main.go, never from candidate-provided output."
+  - "The benchmark verifies every published bundle digest and receipt after the timed section."
+  - "Mutant rejection is proven separately in evidence/mutants.json by running hidden tests and reference public tests on each wrong patch."

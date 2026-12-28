@@ -1,0 +1,614 @@
+diff --git a/contract_test.go b/contract_test.go
+new file mode 100644
+index 0000000..574a465
+--- /dev/null
++++ b/contract_test.go
+@@ -0,0 +1,176 @@
++package burl_test
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"io"
++	"os"
++	"path/filepath"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"burl"
++)
++
++type contractSource struct {
++	data         []byte
++	maxRead      int
++	latency      time.Duration
++	badOffset    int64
++	badRemaining int32
++	mu           sync.Mutex
++	active       int32
++	maxActive    int32
++}
++
++func (s *contractSource) Open(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
++	cur := atomic.AddInt32(&s.active, 1)
++	for {
++		prev := atomic.LoadInt32(&s.maxActive)
++		if cur <= prev || atomic.CompareAndSwapInt32(&s.maxActive, prev, cur) {
++			break
++		}
++	}
++	if s.latency > 0 {
++		select {
++		case <-ctx.Done():
++			atomic.AddInt32(&s.active, -1)
++			return nil, ctx.Err()
++		case <-time.After(s.latency):
++		}
++	}
++	end := off + length
++	if end > int64(len(s.data)) {
++		atomic.AddInt32(&s.active, -1)
++		return nil, io.ErrUnexpectedEOF
++	}
++	buf := append([]byte(nil), s.data[off:end]...)
++	if s.badOffset == off {
++		s.mu.Lock()
++		if s.badRemaining > 0 {
++			buf[0] ^= 0xff
++			s.badRemaining--
++		}
++		s.mu.Unlock()
++	}
++	return &contractReader{src: s, data: buf, limit: s.maxRead}, nil
++}
++
++type contractReader struct {
++	src   *contractSource
++	data  []byte
++	pos   int
++	limit int
++	once  sync.Once
++}
++
++func (r *contractReader) Read(p []byte) (int, error) {
++	if r.pos >= len(r.data) {
++		return 0, io.EOF
++	}
++	n := len(p)
++	if r.limit > 0 && n > r.limit {
++		n = r.limit
++	}
++	if rem := len(r.data) - r.pos; n > rem {
++		n = rem
++	}
++	copy(p[:n], r.data[r.pos:r.pos+n])
++	r.pos += n
++	return n, nil
++}
++
++func (r *contractReader) Close() error {
++	r.once.Do(func() { atomic.AddInt32(&r.src.active, -1) })
++	return nil
++}
++
++func contractPayload(n int, seed byte) []byte {
++	b := make([]byte, n)
++	for i := range b {
++		b[i] = byte(i*17) + seed*3
++	}
++	return b
++}
++
++func contractBuildSpec(t *testing.T, name string, data []byte, chunkSize int) burl.BundleSpec {
++	t.Helper()
++	spec := burl.BundleSpec{Name: name, Size: int64(len(data)), ChunkSize: int64(chunkSize)}
++	whole := sha256.Sum256(data)
++	spec.SHA256 = hex.EncodeToString(whole[:])
++	for off := 0; off < len(data); off += chunkSize {
++		end := off + chunkSize
++		if end > len(data) {
++			end = len(data)
++		}
++		sum := sha256.Sum256(data[off:end])
++		spec.Chunks = append(spec.Chunks, burl.ChunkSpec{
++			Index:  len(spec.Chunks),
++			Offset: int64(off),
++			Length: int64(end - off),
++			SHA256: hex.EncodeToString(sum[:]),
++		})
++	}
++	if err := spec.Validate(); err != nil {
++		t.Fatalf("contract manifest is invalid: %v", err)
++	}
++	return spec
++}
++
++// A failed attempt must never poison the resume record: a later healthy
++// fetch has to verify persisted progress and repair it instead of trusting it.
++func TestContractResumeAfterCorruptChunk(t *testing.T) {
++	data := contractPayload(1024*1024, 3)
++	spec := contractBuildSpec(t, "contract-resume.bin", data, 128*1024)
++	dir := t.TempDir()
++	bad := &contractSource{data: data, badOffset: spec.Chunks[2].Offset, badRemaining: 10}
++	if _, err := burl.Fetch(context.Background(), spec, bad, dir, 2); err == nil {
++		t.Fatalf("expected a corrupted chunk to fail the first attempt")
++	}
++	good := &contractSource{data: data, maxRead: 4096}
++	if _, err := burl.Fetch(context.Background(), spec, good, dir, 2); err != nil {
++		t.Fatalf("healthy resume after a corrupt chunk failed: %v", err)
++	}
++	got, err := os.ReadFile(filepath.Join(dir, spec.Name+".burl"))
++	if err != nil {
++		t.Fatalf("read published data: %v", err)
++	}
++	if sha256.Sum256(got) != sha256.Sum256(data) {
++		t.Fatalf("published data differs from the source")
++	}
++}
++
++// In-flight source requests must never exceed the workers limit.
++func TestContractWorkersBounded(t *testing.T) {
++	data := contractPayload(8*1024*1024, 5)
++	spec := contractBuildSpec(t, "contract-workers.bin", data, 256*1024)
++	src := &contractSource{data: data, latency: 4 * time.Millisecond}
++	if _, err := burl.Fetch(context.Background(), spec, src, t.TempDir(), 2); err != nil {
++		t.Fatalf("Fetch: %v", err)
++	}
++	if peak := atomic.LoadInt32(&src.maxActive); peak > 2 {
++		t.Fatalf("workers limit exceeded: %d requests in flight with workers=2", peak)
++	}
++}
++
++// Sources are allowed to return short reads; the fetcher must keep reading
++// until the whole chunk is present instead of treating one Read as a chunk.
++func TestContractShortReads(t *testing.T) {
++	data := contractPayload(512*1024, 9)
++	spec := contractBuildSpec(t, "contract-short.bin", data, 64*1024)
++	src := &contractSource{data: data, maxRead: 97}
++	dir := t.TempDir()
++	if _, err := burl.Fetch(context.Background(), spec, src, dir, 3); err != nil {
++		t.Fatalf("Fetch with short reads: %v", err)
++	}
++	got, err := os.ReadFile(filepath.Join(dir, spec.Name+".burl"))
++	if err != nil {
++		t.Fatalf("read published data: %v", err)
++	}
++	if sha256.Sum256(got) != sha256.Sum256(data) {
++		t.Fatalf("published data differs from the source")
++	}
++}
+diff --git a/fetch.go b/fetch.go
+index 5ed66c1..9e299e1 100644
+--- a/fetch.go
++++ b/fetch.go
+@@ -5,10 +5,13 @@ import (
+ 	"crypto/sha256"
+ 	"encoding/hex"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+ 	"path/filepath"
++	"sort"
++	"sync"
+ 	"time"
+ )
+ 
+@@ -36,6 +39,9 @@ const (
+ 	dataSuffix    = ".burl"
+ 	receiptSuffix = ".receipt.json"
+ 	stateDirName  = ".burl-state"
++	doneFileName  = "done.json"
++	metaFileName  = "meta.json"
++	partFileName  = "data.part"
+ )
+ 
+ func validateFetchArgs(spec BundleSpec, src Source, dir string, workers int) error {
+@@ -54,10 +60,121 @@ func validateFetchArgs(spec BundleSpec, src Source, dir string, workers int) err
+ 	return nil
+ }
+ 
++type stateMeta struct {
++	Name      string `json:"name"`
++	Size      int64  `json:"size"`
++	ChunkSize int64  `json:"chunk_size"`
++	SHA256    string `json:"sha256"`
++}
++
++func metaFor(spec BundleSpec) stateMeta {
++	return stateMeta{Name: spec.Name, Size: spec.Size, ChunkSize: spec.ChunkSize, SHA256: spec.SHA256}
++}
++
++// fetchState keeps verified progress in a hidden directory: one preallocated
++// staging file written at chunk offsets plus the set of verified chunk indices.
++type fetchState struct {
++	dir      string
++	partPath string
++	part     *os.File
++	mu       sync.Mutex
++	done     map[int]bool
++}
++
++func openState(dir string, spec BundleSpec) (*fetchState, error) {
++	stDir := filepath.Join(dir, stateDirName, spec.Name)
++	metaPath := filepath.Join(stDir, metaFileName)
++	want := metaFor(spec)
++	fresh := false
++	if b, err := os.ReadFile(metaPath); err != nil {
++		fresh = true
++	} else {
++		var got stateMeta
++		if err := json.Unmarshal(b, &got); err != nil || got != want {
++			fresh = true
++		}
++	}
++	if fresh {
++		if err := os.RemoveAll(stDir); err != nil {
++			return nil, err
++		}
++		if err := os.MkdirAll(stDir, 0o755); err != nil {
++			return nil, err
++		}
++		b, err := json.MarshalIndent(want, "", "  ")
++		if err != nil {
++			return nil, err
++		}
++		if err := writeFileAtomic(stDir, metaFileName, append(b, '\n')); err != nil {
++			return nil, err
++		}
++	}
++	st := &fetchState{
++		dir:      stDir,
++		partPath: filepath.Join(stDir, partFileName),
++		done:     make(map[int]bool),
++	}
++	f, err := os.OpenFile(st.partPath, os.O_RDWR|os.O_CREATE, 0o644)
++	if err != nil {
++		return nil, err
++	}
++	info, err := f.Stat()
++	if err != nil {
++		f.Close()
++		return nil, err
++	}
++	if info.Size() != spec.Size {
++		if err := f.Truncate(spec.Size); err != nil {
++			f.Close()
++			return nil, err
++		}
++	}
++	st.part = f
++	if b, err := os.ReadFile(filepath.Join(stDir, doneFileName)); err == nil {
++		var list []int
++		if err := json.Unmarshal(b, &list); err == nil {
++			for _, i := range list {
++				if i >= 0 && i < len(spec.Chunks) {
++					st.done[i] = true
++				}
++			}
++		}
++	}
++	return st, nil
++}
++
++func (s *fetchState) hasDone(i int) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.done[i]
++}
++
++func (s *fetchState) markDone(i int) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.done[i] {
++		return nil
++	}
++	s.done[i] = true
++	list := make([]int, 0, len(s.done))
++	for k := range s.done {
++		list = append(list, k)
++	}
++	sort.Ints(list)
++	b, err := json.Marshal(list)
++	if err != nil {
++		return err
++	}
++	return writeFileAtomic(s.dir, doneFileName, append(b, '\n'))
++}
++
+ // Fetch retrieves one bundle from src and publishes <dir>/<name>.burl plus
+-// <dir>/<name>.receipt.json. The starting implementation verifies every
+-// chunk, then the whole bundle, and only then writes the result. It is
+-// correct but completely serial and does not persist resumable progress.
++// <dir>/<name>.receipt.json. Chunks are fetched in parallel up to workers,
++// verified, then written at their fixed offsets in a hidden staging file that
++// doubles as the application state. A later call re-hashes recorded chunks and
++// fetches only the missing ones. Publication is a rename after the whole digest
++// matches, so failures and cancellations never expose partial output and never
++// touch a previously published bundle.
+ func Fetch(ctx context.Context, spec BundleSpec, src Source, dir string, workers int) (*Receipt, error) {
+ 	if err := validateFetchArgs(spec, src, dir, workers); err != nil {
+ 		return nil, err
+@@ -68,47 +185,133 @@ func Fetch(ctx context.Context, spec BundleSpec, src Source, dir string, workers
+ 	if err := os.MkdirAll(dir, 0o755); err != nil {
+ 		return nil, err
+ 	}
+-	data := make([]byte, 0, spec.Size)
+-	for _, ch := range spec.Chunks {
+-		buf, err := readChunk(ctx, spec.Name, ch, src)
+-		if err != nil {
++	finalData := filepath.Join(dir, spec.Name+dataSuffix)
++	receipt := &Receipt{Name: spec.Name, Size: spec.Size, SHA256: spec.SHA256, Workers: workers, Chunks: len(spec.Chunks)}
++	if finalMatches(ctx, finalData, spec) {
++		receipt.ResumedChunks = len(spec.Chunks)
++		if err := publishReceipt(dir, spec.Name, receipt); err != nil {
+ 			return nil, err
+ 		}
+-		data = append(data, buf...)
++		return receipt, nil
++	}
++	st, err := openState(dir, spec)
++	if err != nil {
++		return nil, err
++	}
++	defer st.part.Close()
++	pending := make([]ChunkSpec, 0, len(spec.Chunks))
++	resumed := 0
++	for _, ch := range spec.Chunks {
++		if st.hasDone(ch.Index) && chunkDataValid(st.part, ch) {
++			resumed++
++			continue
++		}
++		pending = append(pending, ch)
++	}
++	if err := fetchChunks(ctx, spec, src, st, pending, workers); err != nil {
++		return nil, err
+ 	}
+-	sum := sha256.Sum256(data)
+-	if hex.EncodeToString(sum[:]) != spec.SHA256 {
+-		return nil, fmt.Errorf("%w: bundle %s", ErrChecksum, spec.Name)
++	if err := ctx.Err(); err != nil {
++		return nil, err
+ 	}
+-	if err := publishFile(dir, spec.Name+dataSuffix, data); err != nil {
++	if err := verifyWhole(ctx, st.part, spec); err != nil {
+ 		return nil, err
+ 	}
+-	receipt := &Receipt{Name: spec.Name, Size: spec.Size, SHA256: spec.SHA256, Workers: workers, Chunks: len(spec.Chunks)}
++	if err := st.part.Sync(); err != nil {
++		return nil, err
++	}
++	if err := st.part.Close(); err != nil {
++		return nil, err
++	}
++	if err := replaceFile(st.partPath, finalData); err != nil {
++		return nil, err
++	}
++	receipt.ResumedChunks = resumed
+ 	if err := publishReceipt(dir, spec.Name, receipt); err != nil {
+ 		return nil, err
+ 	}
++	os.RemoveAll(st.dir)
+ 	return receipt, nil
+ }
+ 
+-func readChunk(ctx context.Context, name string, ch ChunkSpec, src Source) ([]byte, error) {
++func fetchChunks(ctx context.Context, spec BundleSpec, src Source, st *fetchState, pending []ChunkSpec, workers int) error {
++	if len(pending) == 0 {
++		return nil
++	}
++	n := workers
++	if n > len(pending) {
++		n = len(pending)
++	}
++	runCtx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	jobs := make(chan ChunkSpec)
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	var firstErr error
++	fail := func(err error) {
++		mu.Lock()
++		if firstErr == nil {
++			firstErr = err
++			cancel()
++		}
++		mu.Unlock()
++	}
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for ch := range jobs {
++				if runCtx.Err() != nil {
++					return
++				}
++				if err := fetchChunk(runCtx, spec, ch, src, st); err != nil {
++					fail(err)
++					return
++				}
++			}
++		}()
++	}
++feed:
++	for _, ch := range pending {
++		select {
++		case <-runCtx.Done():
++			break feed
++		case jobs <- ch:
++		}
++	}
++	close(jobs)
++	wg.Wait()
++	if ctx.Err() != nil {
++		return ctx.Err()
++	}
++	return firstErr
++}
++
++func fetchChunk(ctx context.Context, spec BundleSpec, ch ChunkSpec, src Source, st *fetchState) error {
+ 	var lastErr error
+ 	for attempt := 0; attempt < maxAttempts; attempt++ {
+ 		if err := ctx.Err(); err != nil {
+-			return nil, err
++			return err
+ 		}
+-		buf, err := readChunkOnce(ctx, name, ch, src)
++		buf, err := readChunkOnce(ctx, spec.Name, ch, src)
+ 		if err == nil {
+-			return buf, nil
++			if err := writeAtFull(st.part, ch.Offset, buf); err != nil {
++				return err
++			}
++			if err := st.markDone(ch.Index); err != nil {
++				return err
++			}
++			return nil
+ 		}
+ 		lastErr = err
+ 		if ctx.Err() != nil {
+-			return nil, ctx.Err()
++			return ctx.Err()
+ 		}
+ 		if !sleepCtx(ctx, retryDelay) {
+-			return nil, ctx.Err()
++			return ctx.Err()
+ 		}
+ 	}
+-	return nil, lastErr
++	return lastErr
+ }
+ 
+ func readChunkOnce(ctx context.Context, name string, ch ChunkSpec, src Source) ([]byte, error) {
+@@ -128,6 +331,69 @@ func readChunkOnce(ctx context.Context, name string, ch ChunkSpec, src Source) (
+ 	return buf, nil
+ }
+ 
++func writeAtFull(f *os.File, off int64, buf []byte) error {
++	for len(buf) > 0 {
++		n, err := f.WriteAt(buf, off)
++		if err != nil {
++			return err
++		}
++		if n == 0 {
++			return io.ErrShortWrite
++		}
++		off += int64(n)
++		buf = buf[n:]
++	}
++	return nil
++}
++
++func chunkDataValid(f *os.File, ch ChunkSpec) bool {
++	h := sha256.New()
++	r := io.NewSectionReader(f, ch.Offset, ch.Length)
++	n, err := io.Copy(h, r)
++	if err != nil || n != ch.Length {
++		return false
++	}
++	return hex.EncodeToString(h.Sum(nil)) == ch.SHA256
++}
++
++func verifyWhole(ctx context.Context, f *os.File, spec BundleSpec) error {
++	h := sha256.New()
++	r := io.NewSectionReader(f, 0, spec.Size)
++	buf := make([]byte, 128*1024)
++	for {
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		n, err := r.Read(buf)
++		if n > 0 {
++			h.Write(buf[:n])
++		}
++		if err == io.EOF {
++			break
++		}
++		if err != nil {
++			return err
++		}
++	}
++	if hex.EncodeToString(h.Sum(nil)) != spec.SHA256 {
++		return fmt.Errorf("%w: bundle %s", ErrChecksum, spec.Name)
++	}
++	return nil
++}
++
++func finalMatches(ctx context.Context, path string, spec BundleSpec) bool {
++	f, err := os.Open(path)
++	if err != nil {
++		return false
++	}
++	defer f.Close()
++	st, err := f.Stat()
++	if err != nil || st.Size() != spec.Size {
++		return false
++	}
++	return verifyWhole(ctx, f, spec) == nil
++}
++
+ func sleepCtx(ctx context.Context, d time.Duration) bool {
+ 	t := time.NewTimer(d)
+ 	defer t.Stop()
+@@ -148,8 +414,6 @@ func publishReceipt(dir, name string, receipt *Receipt) error {
+ 	return publishFile(dir, name+receiptSuffix, b)
+ }
+ 
+-// publishFile writes data to a hidden temporary file, syncs it, and renames
+-// it over the destination so readers never observe a partial file.
+ func publishFile(dir, name string, data []byte) error {
+ 	tmp, err := os.CreateTemp(dir, ".burl-tmp-*")
+ 	if err != nil {
+@@ -172,15 +436,41 @@ func publishFile(dir, name string, data []byte) error {
+ 		os.Remove(tmpName)
+ 		return err
+ 	}
+-	dest := filepath.Join(dir, name)
+-	if err := os.Rename(tmpName, dest); err != nil {
+-		if rmErr := os.Remove(dest); rmErr == nil {
+-			if err2 := os.Rename(tmpName, dest); err2 == nil {
+-				return nil
+-			}
+-		}
++	if err := replaceFile(tmpName, filepath.Join(dir, name)); err != nil {
++		os.Remove(tmpName)
++		return err
++	}
++	return nil
++}
++
++func writeFileAtomic(dir, name string, data []byte) error {
++	tmp, err := os.CreateTemp(dir, ".part-*")
++	if err != nil {
++		return err
++	}
++	tmpName := tmp.Name()
++	if _, err := tmp.Write(data); err != nil {
++		tmp.Close()
++		os.Remove(tmpName)
++		return err
++	}
++	if err := tmp.Close(); err != nil {
++		os.Remove(tmpName)
++		return err
++	}
++	if err := replaceFile(tmpName, filepath.Join(dir, name)); err != nil {
+ 		os.Remove(tmpName)
+ 		return err
+ 	}
+ 	return nil
+ }
++
++func replaceFile(src, dst string) error {
++	if err := os.Rename(src, dst); err == nil {
++		return nil
++	}
++	if rmErr := os.Remove(dst); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
++		return fmt.Errorf("burl: replace %s: %w", filepath.Base(dst), rmErr)
++	}
++	return os.Rename(src, dst)
++}

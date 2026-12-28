@@ -1,0 +1,104 @@
+diff --git a/fetch.go b/fetch.go
+index 9e299e1..4ad5324 100644
+--- a/fetch.go
++++ b/fetch.go
+@@ -168,13 +168,8 @@ func (s *fetchState) markDone(i int) error {
+ 	return writeFileAtomic(s.dir, doneFileName, append(b, '\n'))
+ }
+ 
+-// Fetch retrieves one bundle from src and publishes <dir>/<name>.burl plus
+-// <dir>/<name>.receipt.json. Chunks are fetched in parallel up to workers,
+-// verified, then written at their fixed offsets in a hidden staging file that
+-// doubles as the application state. A later call re-hashes recorded chunks and
+-// fetches only the missing ones. Publication is a rename after the whole digest
+-// matches, so failures and cancellations never expose partial output and never
+-// touch a previously published bundle.
++// Fetch launches one goroutine per chunk without an in-flight limit and keeps
++// the whole bundle in memory before verifying and publishing it.
+ func Fetch(ctx context.Context, spec BundleSpec, src Source, dir string, workers int) (*Receipt, error) {
+ 	if err := validateFetchArgs(spec, src, dir, workers); err != nil {
+ 		return nil, err
+@@ -194,43 +189,56 @@ func Fetch(ctx context.Context, spec BundleSpec, src Source, dir string, workers
+ 		}
+ 		return receipt, nil
+ 	}
+-	st, err := openState(dir, spec)
+-	if err != nil {
+-		return nil, err
+-	}
+-	defer st.part.Close()
+-	pending := make([]ChunkSpec, 0, len(spec.Chunks))
+-	resumed := 0
++	whole := make([]byte, spec.Size)
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	var firstErr error
+ 	for _, ch := range spec.Chunks {
+-		if st.hasDone(ch.Index) && chunkDataValid(st.part, ch) {
+-			resumed++
+-			continue
+-		}
+-		pending = append(pending, ch)
+-	}
+-	if err := fetchChunks(ctx, spec, src, st, pending, workers); err != nil {
+-		return nil, err
+-	}
+-	if err := ctx.Err(); err != nil {
+-		return nil, err
++		wg.Add(1)
++		go func(ch ChunkSpec) {
++			defer wg.Done()
++			var lastErr error
++			for attempt := 0; attempt < maxAttempts; attempt++ {
++				if err := ctx.Err(); err != nil {
++					lastErr = err
++					break
++				}
++				buf, err := readChunkOnce(ctx, spec.Name, ch, src)
++				if err == nil {
++					copy(whole[ch.Offset:ch.Offset+ch.Length], buf)
++					return
++				}
++				lastErr = err
++				if ctx.Err() != nil {
++					lastErr = ctx.Err()
++					break
++				}
++				time.Sleep(retryDelay)
++			}
++			mu.Lock()
++			if firstErr == nil {
++				firstErr = lastErr
++			}
++			mu.Unlock()
++		}(ch)
+ 	}
+-	if err := verifyWhole(ctx, st.part, spec); err != nil {
+-		return nil, err
++	wg.Wait()
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
+ 	}
+-	if err := st.part.Sync(); err != nil {
+-		return nil, err
++	if firstErr != nil {
++		return nil, firstErr
+ 	}
+-	if err := st.part.Close(); err != nil {
+-		return nil, err
++	sum := sha256.Sum256(whole)
++	if hex.EncodeToString(sum[:]) != spec.SHA256 {
++		return nil, fmt.Errorf("%w: bundle %s", ErrChecksum, spec.Name)
+ 	}
+-	if err := replaceFile(st.partPath, finalData); err != nil {
++	if err := publishFile(dir, spec.Name+dataSuffix, whole); err != nil {
+ 		return nil, err
+ 	}
+-	receipt.ResumedChunks = resumed
+ 	if err := publishReceipt(dir, spec.Name, receipt); err != nil {
+ 		return nil, err
+ 	}
+-	os.RemoveAll(st.dir)
+ 	return receipt, nil
+ }
+ 
